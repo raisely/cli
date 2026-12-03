@@ -1,3 +1,4 @@
+import _ from 'lodash';
 import api from './api.js';
 import { loadBabelCore } from './babel.js';
 import { loadConfig } from '../config.js';
@@ -88,8 +89,20 @@ export async function updateComponentConfig({ file, config }, opts = {}) {
 	});
 }
 
+export function hasComponentChanged(remoteComponent, { file, config }) {
+	const remoteHtml = remoteComponent?.latestHtml;
+	const remoteEditable = remoteComponent?.latestSchema?.data?.editable;
+	return remoteHtml !== file || !_.isEqual(remoteEditable, config.fields);
+}
+
 export async function updateComponentFile({ file, config }, opts = {}) {
 	const component = await getComponent(config.uuid, opts);
+	if (
+		opts.skipUnchanged &&
+		!hasComponentChanged(component?.data, { file, config })
+	) {
+		return { skipped: true };
+	}
 	return await api({
 		path: `/components/${config.uuid}?private=1`,
 		method: 'PATCH',
@@ -145,7 +158,8 @@ export async function compileComponents() {
 	const componentsDir = path.join(process.cwd(), 'components');
 	const components = [];
 	for (const file of fs.readdirSync(componentsDir)) {
-		if (!fs.statSync(path.join(componentsDir, file)).isDirectory()) continue;
+		if (!fs.statSync(path.join(componentsDir, file)).isDirectory())
+			continue;
 		const component = {
 			name: file,
 			latestHtml: fs.readFileSync(

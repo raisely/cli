@@ -13,7 +13,11 @@ vi.mock('../src/config.js', () => ({
 	loadConfig: mocks.loadConfig,
 }));
 
-import { createComponent } from '../src/actions/components.js';
+import {
+	createComponent,
+	hasComponentChanged,
+	updateComponentFile,
+} from '../src/actions/components.js';
 
 const USERS_ME_404 =
 	'https://api.raisely.com/v3/users/me (404) failed with message: user with uuid 5be64da0-xxxx... was not found';
@@ -176,6 +180,157 @@ describe('createComponent', () => {
 		);
 		await expect(createComponent({ name: 'my-widget' })).rejects.not.toBe(
 			authenticateError
+		);
+	});
+});
+
+describe('hasComponentChanged', () => {
+	test('returns false when both latestHtml and editable fields match', () => {
+		const remote = {
+			latestHtml: 'export default () => null;',
+			latestSchema: {
+				data: {
+					editable: [{ id: 'title', type: 'text' }],
+				},
+			},
+		};
+
+		expect(
+			hasComponentChanged(remote, {
+				file: 'export default () => null;',
+				config: { fields: [{ id: 'title', type: 'text' }] },
+			})
+		).toBe(false);
+	});
+
+	test('returns true when latestHtml differs', () => {
+		const remote = {
+			latestHtml: 'export default () => "old";',
+			latestSchema: {
+				data: {
+					editable: [{ id: 'title', type: 'text' }],
+				},
+			},
+		};
+
+		expect(
+			hasComponentChanged(remote, {
+				file: 'export default () => "new";',
+				config: { fields: [{ id: 'title', type: 'text' }] },
+			})
+		).toBe(true);
+	});
+
+	test('returns true when editable fields differ', () => {
+		const remote = {
+			latestHtml: 'export default () => null;',
+			latestSchema: {
+				data: {
+					editable: [{ id: 'title', type: 'text' }],
+				},
+			},
+		};
+
+		expect(
+			hasComponentChanged(remote, {
+				file: 'export default () => null;',
+				config: {
+					fields: [
+						{ id: 'title', type: 'text' },
+						{ id: 'subtitle', type: 'text' },
+					],
+				},
+			})
+		).toBe(true);
+	});
+});
+
+describe('updateComponentFile', () => {
+	beforeEach(() => {
+		vi.clearAllMocks();
+	});
+
+	test('skips PATCH when skipUnchanged is true and remote matches local', async () => {
+		mocks.api.mockResolvedValueOnce({
+			data: {
+				uuid: 'comp-1',
+				latestVersion: 3,
+				latestHtml: 'export default () => null;',
+				latestSchema: {
+					data: {
+						editable: [{ id: 'title', type: 'text' }],
+					},
+				},
+			},
+		});
+
+		const result = await updateComponentFile(
+			{
+				file: 'export default () => null;',
+				config: {
+					uuid: 'comp-1',
+					fields: [{ id: 'title', type: 'text' }],
+				},
+			},
+			{ skipUnchanged: true }
+		);
+
+		expect(result).toEqual({ skipped: true });
+		expect(mocks.api).toHaveBeenCalledTimes(1);
+		expect(mocks.api).toHaveBeenCalledWith(
+			expect.objectContaining({
+				path: '/components/comp-1',
+			})
+		);
+	});
+
+	test('sends a single PATCH with latestHtml and editable fields when changed', async () => {
+		mocks.api
+			.mockResolvedValueOnce({
+				data: {
+					uuid: 'comp-1',
+					latestVersion: 3,
+					latestHtml: 'export default () => "old";',
+					latestSchema: {
+						data: {
+							editable: [{ id: 'title', type: 'text' }],
+						},
+					},
+				},
+			})
+			.mockResolvedValueOnce({
+				data: { uuid: 'comp-1', latestVersion: 4 },
+			});
+
+		await updateComponentFile(
+			{
+				file: 'export default () => "new";',
+				config: {
+					uuid: 'comp-1',
+					fields: [{ id: 'title', type: 'rich-text' }],
+				},
+			},
+			{ skipUnchanged: true }
+		);
+
+		expect(mocks.api).toHaveBeenCalledTimes(2);
+		expect(mocks.api).toHaveBeenNthCalledWith(
+			2,
+			expect.objectContaining({
+				path: '/components/comp-1?private=1',
+				method: 'PATCH',
+				json: {
+					data: {
+						latestHtml: 'export default () => "new";',
+						latestSchema: {
+							data: {
+								editable: [{ id: 'title', type: 'rich-text' }],
+							},
+						},
+						latestVersion: 4,
+					},
+				},
+			})
 		);
 	});
 });
