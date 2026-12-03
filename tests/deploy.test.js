@@ -290,8 +290,42 @@ describe('deploy command', () => {
 			expect.stringContaining('.DS_Store'),
 			expect.anything()
 		);
-		expect(mocks.updateComponentConfig).toHaveBeenCalledTimes(1);
+		expect(mocks.updateComponentConfig).not.toHaveBeenCalled();
 		expect(mocks.updateComponentFile).toHaveBeenCalledTimes(1);
+		expect(mocks.updateComponentFile).toHaveBeenCalledWith(
+			{
+				file: '',
+				config: {},
+			},
+			{ skipUnchanged: true }
+		);
+		expect(process.exitCode).toBeUndefined();
+	});
+
+	test('reports skipped unchanged components without calling updateComponentConfig', async () => {
+		mocks.fs.readdirSync.mockImplementation((target, options) => {
+			if (options && options.withFileTypes) return [];
+			if (target === '/repo/components') return ['hero', 'footer'];
+			return [];
+		});
+		mocks.fs.readFileSync.mockImplementation((target) => {
+			if (String(target).endsWith('.json')) return '{}';
+			return 'export default () => null;';
+		});
+		mocks.updateComponentFile
+			.mockResolvedValueOnce({ skipped: true })
+			.mockResolvedValueOnce({ data: { uuid: 'footer-uuid' } });
+
+		await deploy({});
+
+		expect(mocks.updateComponentConfig).not.toHaveBeenCalled();
+		expect(mocks.updateComponentFile).toHaveBeenCalledTimes(2);
+		const componentsLoader = mocks.ora.mock.results.find(
+			(r) => r.value?.label === 'Uploading components'
+		)?.value;
+		expect(componentsLoader.succeed).toHaveBeenCalledWith(
+			'Uploaded 1 component(s) (1 unchanged skipped)'
+		);
 		expect(process.exitCode).toBeUndefined();
 	});
 
