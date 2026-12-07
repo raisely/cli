@@ -1,4 +1,8 @@
 
+# 2.1.3
+- Fixed `raisely deploy` sending duplicate component PATCH requests when a component bundle rebuild ran mid-deploy (SIR-2552).
+- Fixed `raisely deploy` re-uploading components whose compiled output and config did not change.
+
 # 2.1.2
 - Fixed `raisely update` and `raisely init` overwriting custom pages. Custom page-builder pages all share the name `legacy`, so only one of them reached disk. Pages now use their unique name, or their path when the name is shared, so each page gets its own file.
 - Fixed custom pages with the same name after sanitizing (for example `/profile` and a template page at `/:id`). They now get a short uuid suffix in the filename.

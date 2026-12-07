@@ -1,6 +1,6 @@
 {
 	"name": "@raisely/cli",
-	"version": "2.1.2",
+	"version": "2.1.3",
 	"description": "Raisely CLI for local development",
 	"main": "./src/cli.js",
 	"type": "module",
