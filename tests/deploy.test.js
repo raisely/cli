@@ -623,4 +623,132 @@ describe('deploy command', () => {
 		expect(mocks.uploadPage).not.toHaveBeenCalled();
 		expect(mocks.log).toHaveBeenCalledWith('Deploy aborted', 'red');
 	});
+
+	test('component upload failure sets exitCode 1 and prints error summary without All done!', async () => {
+		mocks.fs.readdirSync.mockImplementation((target, options) => {
+			if (options && options.withFileTypes) return [];
+			if (target === '/repo/components') return ['hero', 'footer'];
+			return [];
+		});
+		mocks.fs.readFileSync.mockImplementation((target) => {
+			if (String(target).endsWith('.json')) return '{}';
+			return 'export default () => null;';
+		});
+		mocks.updateComponentFile
+			.mockRejectedValueOnce(new Error('Component hero failed'))
+			.mockResolvedValueOnce({ data: { uuid: 'footer-uuid' } });
+
+		await deploy({});
+
+		expect(process.exitCode).toBe(1);
+		expect(mocks.informUpdate).not.toHaveBeenCalled();
+		expect(mocks.log).not.toHaveBeenCalledWith('All done!', 'green');
+		expect(mocks.log).toHaveBeenCalledWith(
+			'Deploy failed: 1 component failed to upload.',
+			'red'
+		);
+	});
+
+	test('page upload failure sets exitCode 1 and prints error summary without All done!', async () => {
+		mocks.fs.existsSync.mockImplementation(
+			(target) => target !== '/repo/components'
+		);
+		mocks.glob.mockResolvedValue([
+			'campaigns/my-campaign/pages/home.json',
+			'campaigns/my-campaign/pages/about.json',
+		]);
+		mocks.fs.readFileSync.mockImplementation((target) => {
+			if (String(target).endsWith('home.json')) {
+				return JSON.stringify({
+					uuid: 'page-home',
+					campaignUuid: 'campaign-uuid',
+					body: [],
+				});
+			}
+			if (String(target).endsWith('about.json')) {
+				return JSON.stringify({
+					uuid: 'page-about',
+					campaignUuid: 'campaign-uuid',
+					body: [],
+				});
+			}
+			return '';
+		});
+		mocks.uploadPage
+			.mockRejectedValueOnce(new Error('Home page failed'))
+			.mockRejectedValueOnce(new Error('About page failed'));
+
+		await deploy({});
+
+		expect(process.exitCode).toBe(1);
+		expect(mocks.informUpdate).not.toHaveBeenCalled();
+		expect(mocks.log).not.toHaveBeenCalledWith('All done!', 'green');
+		expect(mocks.log).toHaveBeenCalledWith(
+			'Deploy failed: 2 pages failed to upload.',
+			'red'
+		);
+	});
+
+	test('component and page upload failures report both counts and set exitCode 1', async () => {
+		mocks.fs.readdirSync.mockImplementation((target, options) => {
+			if (options && options.withFileTypes) return [];
+			if (target === '/repo/components') return ['hero', 'footer'];
+			return [];
+		});
+		mocks.glob.mockResolvedValue(['campaigns/my-campaign/pages/home.json']);
+		mocks.fs.readFileSync.mockImplementation((target) => {
+			if (String(target).endsWith('home.json')) {
+				return JSON.stringify({
+					uuid: 'page-home',
+					campaignUuid: 'campaign-uuid',
+					body: [],
+				});
+			}
+			if (String(target).endsWith('.json')) return '{}';
+			return 'export default () => null;';
+		});
+		mocks.updateComponentFile
+			.mockRejectedValueOnce(new Error('Hero failed'))
+			.mockRejectedValueOnce(new Error('Footer failed'));
+		mocks.uploadPage.mockRejectedValueOnce(new Error('Home failed'));
+
+		await deploy({});
+
+		expect(process.exitCode).toBe(1);
+		expect(mocks.informUpdate).not.toHaveBeenCalled();
+		expect(mocks.log).not.toHaveBeenCalledWith('All done!', 'green');
+		expect(mocks.log).toHaveBeenCalledWith(
+			'Deploy failed: 2 components and 1 page failed to upload.',
+			'red'
+		);
+	});
+
+	test('full success prints All done! and leaves exitCode unset (0)', async () => {
+		mocks.fs.readdirSync.mockImplementation((target, options) => {
+			if (options && options.withFileTypes) return [];
+			if (target === '/repo/components') return ['hero'];
+			return [];
+		});
+		mocks.glob.mockResolvedValue(['campaigns/my-campaign/pages/home.json']);
+		mocks.fs.readFileSync.mockImplementation((target) => {
+			if (String(target).endsWith('home.json')) {
+				return JSON.stringify({
+					uuid: 'page-home',
+					campaignUuid: 'campaign-uuid',
+					body: [],
+				});
+			}
+			if (String(target).endsWith('.json')) return '{}';
+			return 'export default () => null;';
+		});
+
+		await deploy({});
+
+		expect(mocks.uploadStyles).toHaveBeenCalledTimes(1);
+		expect(mocks.updateComponentFile).toHaveBeenCalledTimes(1);
+		expect(mocks.uploadPage).toHaveBeenCalledTimes(1);
+		expect(mocks.informUpdate).toHaveBeenCalledTimes(1);
+		expect(mocks.log).toHaveBeenCalledWith('All done!', 'green');
+		expect(process.exitCode).toBeUndefined();
+	});
 });
