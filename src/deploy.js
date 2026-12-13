@@ -451,15 +451,25 @@ export default async function deploy(options = {}) {
 			const remotePage = remotePagesByCampaign
 				.get(pageData.campaignUuid)
 				?.get(pageData.uuid);
-			if (!options.allPages && !hasPageChanged(remotePage, pageData)) {
+			const orgUuid =
+				campaignsByUuid.get(pageData.campaignUuid)?.organisationUuid ||
+				config.organisationUuid;
+			const changedVsLive = hasPageChanged(remotePage, pageData);
+			const mayHaveStaleDraft =
+				Boolean(orgUuid && versioningByOrg.get(orgUuid) === true) &&
+				pageData.body !== undefined &&
+				remotePage?.hasDrafts === true;
+			if (!options.allPages && !changedVsLive && !mayHaveStaleDraft) {
 				skippedPages += 1;
 				continue;
 			}
 
-			const orgUuid =
-				campaignsByUuid.get(pageData.campaignUuid)?.organisationUuid ||
-				config.organisationUuid;
-			pagesToDeploy.push({ pageData, remotePage, orgUuid });
+			pagesToDeploy.push({
+				pageData,
+				remotePage,
+				orgUuid,
+				changedVsLive,
+			});
 		}
 
 		const preloadedDraftsByPage = new Map();
@@ -514,7 +524,12 @@ export default async function deploy(options = {}) {
 		}
 
 		const pageTasks = [];
-		for (const { pageData, remotePage, orgUuid } of pagesToDeploy) {
+		for (const {
+			pageData,
+			remotePage,
+			orgUuid,
+			changedVsLive,
+		} of pagesToDeploy) {
 			pageTasks.push(
 				limit(async () => {
 					if (orgUuid && versioningByOrg.get(orgUuid) === true) {
@@ -535,6 +550,15 @@ export default async function deploy(options = {}) {
 							versioningByOrg.set(orgUuid, false);
 						}
 						return result;
+					}
+					if (!options.allPages && !changedVsLive) {
+						return {
+							mode: 'classic-skipped',
+							metadataUpdated: false,
+							draftAction: 'none',
+							draftName: null,
+							warnings: [],
+						};
 					}
 					await uploadPage(pageData);
 					return {
@@ -565,6 +589,9 @@ export default async function deploy(options = {}) {
 				result?.mode === 'classic' ||
 				result?.mode === 'classic-fallback'
 		);
+		const classicSkippedPages = fulfilledResults.filter(
+			(result) => result?.mode === 'classic-skipped'
+		).length;
 		const usedVersioning =
 			versionedResults.length > 0 ||
 			(pageResults.length === 0 && hasAnyVersioningOrg);
@@ -653,13 +680,14 @@ export default async function deploy(options = {}) {
 			);
 		} else {
 			const uploadedPages = classicResults.length;
-			if (skippedPages > 0 && uploadedPages === 0) {
+			const totalClassicSkippedPages = skippedPages + classicSkippedPages;
+			if (totalClassicSkippedPages > 0 && uploadedPages === 0) {
 				pageLoader.succeed(
-					`Pages up to date (0 uploaded, ${skippedPages} unchanged skipped)`
+					`Pages up to date (0 uploaded, ${totalClassicSkippedPages} unchanged skipped)`
 				);
-			} else if (skippedPages > 0) {
+			} else if (totalClassicSkippedPages > 0) {
 				pageLoader.succeed(
-					`Uploaded ${uploadedPages} page(s) (${skippedPages} unchanged skipped)`
+					`Uploaded ${uploadedPages} page(s) (${totalClassicSkippedPages} unchanged skipped)`
 				);
 			} else {
 				pageLoader.succeed(

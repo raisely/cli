@@ -739,4 +739,97 @@ describe('deployVersionedPage', () => {
 			})
 		);
 	});
+
+	test('updates a stale reusable draft when local body matches live and remotePage.hasDrafts is true', async () => {
+		const liveBody = [
+			{ type: 'row', blocks: [{ type: 'heading', text: 'Live' }] },
+		];
+		const staleDraftBody = [
+			{ type: 'row', blocks: [{ type: 'heading', text: 'Stale' }] },
+		];
+		const remote = makePage({ body: liveBody, hasDrafts: true });
+		const local = makePage({ body: liveBody });
+
+		mocks.api
+			.mockResolvedValueOnce({
+				data: {
+					drafts: [
+						{ uuid: 'draft-1', name: 'CLI deploy', lockVersion: 4 },
+					],
+					openDraft: {
+						uuid: 'draft-1',
+						name: 'CLI deploy',
+						lockVersion: 4,
+						body: staleDraftBody,
+					},
+				},
+			})
+			.mockResolvedValueOnce({
+				data: { uuid: 'draft-1', name: 'CLI deploy', lockVersion: 5 },
+			});
+
+		const result = await deployVersionedPage({
+			pageData: local,
+			remotePage: remote,
+		});
+
+		expect(result).toEqual({
+			mode: 'versioned',
+			metadataUpdated: false,
+			draftAction: 'updated',
+			draftName: 'CLI deploy',
+			warnings: [],
+		});
+		expect(mocks.api).toHaveBeenNthCalledWith(1, {
+			path: '/pages/page-1/drafts',
+			method: 'GET',
+		});
+		expect(mocks.api).toHaveBeenNthCalledWith(2, {
+			path: '/pages/page-1/drafts/draft-1',
+			method: 'PATCH',
+			json: {
+				data: {
+					body: liveBody,
+					title: 'About Us',
+					lockVersion: 4,
+				},
+			},
+		});
+	});
+
+	test('does not create a new draft when local body matches live, remotePage.hasDrafts is true, and only another draft exists', async () => {
+		const liveBody = [
+			{ type: 'row', blocks: [{ type: 'heading', text: 'Live' }] },
+		];
+		const remote = makePage({ body: liveBody, hasDrafts: true });
+		const local = makePage({ body: liveBody });
+
+		mocks.api.mockResolvedValueOnce({
+			data: {
+				drafts: [
+					{ uuid: 'draft-other', name: 'Spring copy', lockVersion: 1 },
+				],
+				openDraft: {
+					uuid: 'draft-other',
+					name: 'Spring copy',
+					lockVersion: 1,
+					body: [{ type: 'row', blocks: [] }],
+				},
+			},
+		});
+
+		const result = await deployVersionedPage({
+			pageData: local,
+			remotePage: remote,
+		});
+
+		expect(result).toEqual({
+			mode: 'versioned',
+			metadataUpdated: false,
+			draftAction: 'none',
+			draftName: null,
+			warnings: [],
+		});
+		expect(mocks.api).toHaveBeenCalledTimes(1);
+	});
 });

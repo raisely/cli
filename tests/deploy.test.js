@@ -1153,4 +1153,79 @@ describe('deploy command', () => {
 			'yellow'
 		);
 	});
+
+	test('checks pages with open drafts even when local body matches live, while skipping pages with hasDrafts false', async () => {
+		mocks.fs.existsSync.mockImplementation(
+			(target) => target !== '/repo/components'
+		);
+		mocks.getCampaign.mockResolvedValue({
+			data: {
+				uuid: 'campaign-uuid',
+				path: 'my-campaign',
+				organisationUuid: 'org-1',
+			},
+		});
+		mocks.getOrganisationCampaignVersioning.mockResolvedValue(true);
+		mocks.glob.mockResolvedValue([
+			'campaigns/my-campaign/pages/stale-draft.json',
+			'campaigns/my-campaign/pages/clean.json',
+		]);
+
+		const stalePage = {
+			uuid: 'page-stale',
+			campaignUuid: 'campaign-uuid',
+			path: '/stale',
+			title: 'Stale',
+			status: 'PUBLISHED',
+			body: [{ type: 'row', blocks: [{ text: 'Live' }] }],
+		};
+		const cleanPage = {
+			uuid: 'page-clean',
+			campaignUuid: 'campaign-uuid',
+			path: '/clean',
+			title: 'Clean',
+			status: 'PUBLISHED',
+			body: [{ type: 'row', blocks: [{ text: 'Live' }] }],
+		};
+
+		mocks.fs.readFileSync.mockImplementation((target) => {
+			if (String(target).endsWith('stale-draft.json')) {
+				return JSON.stringify(stalePage);
+			}
+			if (String(target).endsWith('clean.json')) {
+				return JSON.stringify(cleanPage);
+			}
+			return '';
+		});
+		mocks.getCampaignPages.mockResolvedValue([
+			{ ...stalePage, hasDrafts: true },
+			{ ...cleanPage, hasDrafts: false },
+		]);
+		mocks.deployVersionedPage.mockResolvedValueOnce({
+			mode: 'versioned',
+			metadataUpdated: false,
+			draftAction: 'updated',
+			draftName: 'CLI deploy',
+			warnings: [],
+		});
+
+		await deploy({});
+
+		expect(mocks.deployVersionedPage).toHaveBeenCalledTimes(1);
+		expect(mocks.deployVersionedPage).toHaveBeenCalledWith(
+			expect.objectContaining({
+				pageData: stalePage,
+				remotePage: expect.objectContaining({
+					uuid: 'page-stale',
+					hasDrafts: true,
+				}),
+			})
+		);
+		const pageLoader = mocks.ora.mock.results.find(
+			(r) => r.value?.label === 'Uploading pages'
+		)?.value;
+		expect(pageLoader.succeed).toHaveBeenCalledWith(
+			'Saved 1 page(s) to draft "CLI deploy" (1 skipped)'
+		);
+	});
 });

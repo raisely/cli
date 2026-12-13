@@ -289,7 +289,13 @@ export async function getPageEdition(pageUuid, editionUuid) {
  */
 export async function savePageDraft(
 	pageUuid,
-	{ body, title, draftName = DEFAULT_DRAFT_NAME, preloadedDrafts }
+	{
+		body,
+		title,
+		draftName = DEFAULT_DRAFT_NAME,
+		preloadedDrafts,
+		updateOnly = false,
+	}
 ) {
 	const resolvedName =
 		typeof draftName === 'string' && draftName.trim()
@@ -353,6 +359,14 @@ export async function savePageDraft(
 			action: 'updated',
 			draftName: existingDraft.name || resolvedName,
 			draftUuid: existingDraft.uuid,
+		};
+	}
+
+	if (updateOnly) {
+		return {
+			action: 'none',
+			draftName: null,
+			draftUuid: null,
 		};
 	}
 
@@ -438,6 +452,11 @@ export async function deployVersionedPage({
 	const bodyChanged =
 		pageData.body !== undefined &&
 		(!remotePage || !_.isEqual(remotePage.body, pageData.body));
+	const shouldSyncExistingDraft =
+		!bodyChanged &&
+		pageData.body !== undefined &&
+		(remotePage?.hasDrafts === true || Boolean(preloadedDrafts));
+	const needsDraftCheck = bodyChanged || shouldSyncExistingDraft;
 
 	const warnings = [];
 	const pageLabel = pageData.path || pageData.title || pageData.uuid;
@@ -461,12 +480,14 @@ export async function deployVersionedPage({
 	}
 
 	let draftsResult = preloadedDrafts;
-	if (bodyChanged && !draftsResult) {
+	if (needsDraftCheck && !draftsResult) {
 		try {
 			draftsResult = await getPageDrafts(pageData.uuid);
 		} catch (error) {
 			if (isDraftRoutesUnavailableError(error)) {
-				await uploadPage(pageData);
+				if (hasPageChanged(remotePage, pageData)) {
+					await uploadPage(pageData);
+				}
 				return {
 					mode: 'classic-fallback',
 					metadataUpdated: false,
@@ -487,12 +508,13 @@ export async function deployVersionedPage({
 	let draftAction = 'none';
 	let usedDraftName = null;
 
-	if (bodyChanged) {
+	if (needsDraftCheck) {
 		const draftResult = await savePageDraft(pageData.uuid, {
 			body: pageData.body,
 			title: pageData.title ?? remotePage?.title,
 			draftName,
 			preloadedDrafts: draftsResult,
+			updateOnly: !bodyChanged,
 		});
 		draftAction = draftResult.action;
 		usedDraftName = draftResult.draftName;
