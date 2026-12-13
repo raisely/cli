@@ -1,6 +1,7 @@
 import path from 'path';
 import fs from 'fs';
 
+import _ from 'lodash';
 import Handlebars from 'handlebars';
 import glob from 'glob-promise';
 
@@ -102,7 +103,7 @@ export function buildPageOverrideScript(compiledMap) {
 </script>`;
 }
 
-const PATCHABLE_FIELDS = [
+export const PATCHABLE_FIELDS = [
 	'body',
 	'title',
 	'internalTitle',
@@ -118,6 +119,40 @@ const PATCHABLE_FIELDS = [
 	'protected',
 	'public',
 ];
+
+/**
+ * Fetch all remote pages (including body) for a campaign.
+ * @param {string} campaignUuid
+ * @returns {Promise<Array<object>>}
+ */
+export async function getCampaignPages(campaignUuid) {
+	const response = await api({
+		path: `/campaigns/${campaignUuid}/pages?private=1&includeBody=1&limit=999`,
+	});
+	return Array.isArray(response?.data) ? response.data : [];
+}
+
+/**
+ * Compare a local page JSON against its remote counterpart across
+ * body, page metadata fields, and status.
+ * @param {object | undefined} remotePage
+ * @param {object} localPage
+ * @returns {boolean}
+ */
+export function hasPageChanged(remotePage, localPage) {
+	if (!remotePage) {
+		return true;
+	}
+	for (const field of PATCHABLE_FIELDS) {
+		if (localPage[field] === undefined) {
+			continue;
+		}
+		if (!_.isEqual(remotePage[field], localPage[field])) {
+			return true;
+		}
+	}
+	return false;
+}
 
 /**
  * PATCH /v3/pages/:uuid with updated page fields from local JSON.

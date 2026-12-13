@@ -98,6 +98,7 @@ export async function cli() {
 			'-f, --force',
 			'Deploy without asking for confirmation (non-interactive)'
 		)
+		.option('--all-pages', 'Upload every local page even when unchanged')
 		.action(deploy);
 
 	program
