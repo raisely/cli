@@ -147,7 +147,7 @@ function isNameTakenError(error) {
 	return code === 'name_taken';
 }
 
-function isDraftRoutesUnavailableError(error) {
+export function isDraftRoutesUnavailableError(error) {
 	if (error?.status !== 404) return false;
 	const code = error?.code ?? error?.errors?.[0]?.code;
 	return code !== 'draft_deleted';
@@ -289,14 +289,15 @@ export async function getPageEdition(pageUuid, editionUuid) {
  */
 export async function savePageDraft(
 	pageUuid,
-	{ body, title, draftName = DEFAULT_DRAFT_NAME }
+	{ body, title, draftName = DEFAULT_DRAFT_NAME, preloadedDrafts }
 ) {
 	const resolvedName =
 		typeof draftName === 'string' && draftName.trim()
 			? draftName.trim()
 			: DEFAULT_DRAFT_NAME;
 
-	const { drafts, openDraft } = await getPageDrafts(pageUuid);
+	const { drafts, openDraft } =
+		preloadedDrafts ?? (await getPageDrafts(pageUuid));
 	const targetKey = normalizeDraftName(resolvedName);
 	const existingDraft = drafts.find(
 		(draft) => normalizeDraftName(draft?.name) === targetKey
@@ -427,6 +428,7 @@ export async function deployVersionedPage({
 	pageData,
 	remotePage,
 	draftName = DEFAULT_DRAFT_NAME,
+	preloadedDrafts,
 }) {
 	if (!pageData?.uuid) {
 		throw new Error('Page JSON must include uuid to deploy');
@@ -458,18 +460,10 @@ export async function deployVersionedPage({
 		);
 	}
 
-	let draftAction = 'none';
-	let usedDraftName = null;
-
-	if (bodyChanged) {
+	let draftsResult = preloadedDrafts;
+	if (bodyChanged && !draftsResult) {
 		try {
-			const draftResult = await savePageDraft(pageData.uuid, {
-				body: pageData.body,
-				title: pageData.title ?? remotePage?.title,
-				draftName,
-			});
-			draftAction = draftResult.action;
-			usedDraftName = draftResult.draftName;
+			draftsResult = await getPageDrafts(pageData.uuid);
 		} catch (error) {
 			if (isDraftRoutesUnavailableError(error)) {
 				await uploadPage(pageData);
@@ -488,6 +482,20 @@ export async function deployVersionedPage({
 	const metadataUpdated = Object.keys(changedMetadata).length > 0;
 	if (metadataUpdated) {
 		await uploadPageMetadata(pageData.uuid, changedMetadata);
+	}
+
+	let draftAction = 'none';
+	let usedDraftName = null;
+
+	if (bodyChanged) {
+		const draftResult = await savePageDraft(pageData.uuid, {
+			body: pageData.body,
+			title: pageData.title ?? remotePage?.title,
+			draftName,
+			preloadedDrafts: draftsResult,
+		});
+		draftAction = draftResult.action;
+		usedDraftName = draftResult.draftName;
 	}
 
 	return {

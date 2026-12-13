@@ -60,19 +60,17 @@ export default async function api(options) {
 						...(isJson && !options.formData
 							? {
 									'Content-Type': 'application/json',
-								}
+							  }
 							: {}),
-						...(bearer
-							? { Authorization: `Bearer ${bearer}` }
-							: {}),
+						...(bearer ? { Authorization: `Bearer ${bearer}` } : {}),
 						...options.headers,
 						'x-raisely-client': 'cli',
 					},
 					body:
 						options.method !== 'GET'
 							? (options.rawBody ??
-								options.formData ??
-								(options.json
+							  options.formData ??
+							  (options.json
 									? JSON.stringify(options.json)
 									: undefined))
 							: undefined,

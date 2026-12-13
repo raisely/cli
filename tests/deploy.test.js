@@ -34,6 +34,7 @@ const mocks = vi.hoisted(() => {
 		deployVersionedPage: vi.fn(),
 		getCampaignPages: vi.fn(),
 		getOrganisationCampaignVersioning: vi.fn(),
+		getPageDrafts: vi.fn(),
 		validateCampaignSass: vi.fn(),
 		validateComponent: vi.fn(),
 		inquirerPrompt: vi.fn(),
@@ -106,6 +107,7 @@ vi.mock('../src/actions/pages.js', async () => {
 		getCampaignPages: mocks.getCampaignPages,
 		getOrganisationCampaignVersioning:
 			mocks.getOrganisationCampaignVersioning,
+		getPageDrafts: mocks.getPageDrafts,
 	};
 });
 
@@ -150,6 +152,7 @@ function setDefaultMocks() {
 	});
 	mocks.getCampaignPages.mockResolvedValue([]);
 	mocks.getOrganisationCampaignVersioning.mockResolvedValue(false);
+	mocks.getPageDrafts.mockResolvedValue({ drafts: [], openDraft: null });
 	mocks.validateCampaignSass.mockResolvedValue({ ok: true });
 	mocks.validateComponent.mockResolvedValue({ ok: true });
 	mocks.inquirerPrompt.mockResolvedValue({ confirm: true });
@@ -1004,6 +1007,149 @@ describe('deploy command', () => {
 		);
 		expect(mocks.log).toHaveBeenCalledWith(
 			expect.stringMatching(/--draft-name "My Draft" is ignored/i),
+			'yellow'
+		);
+	});
+
+	test('probes draft routes once per versioned org and falls back all org pages to classic on 404', async () => {
+		mocks.fs.existsSync.mockImplementation(
+			(target) => target !== '/repo/components'
+		);
+		mocks.getCampaign.mockResolvedValue({
+			data: {
+				uuid: 'campaign-uuid',
+				path: 'my-campaign',
+				organisationUuid: 'org-1',
+			},
+		});
+		mocks.getOrganisationCampaignVersioning.mockResolvedValue(true);
+		mocks.getPageDrafts.mockRejectedValueOnce(
+			Object.assign(new Error('Page drafts are not available'), {
+				status: 404,
+				code: 'not found',
+			})
+		);
+		mocks.glob.mockResolvedValue([
+			'campaigns/my-campaign/pages/meta-only.json',
+			'campaigns/my-campaign/pages/body-changed.json',
+		]);
+		mocks.fs.readFileSync.mockImplementation((target) => {
+			if (String(target).endsWith('meta-only.json')) {
+				return JSON.stringify({
+					uuid: 'page-meta',
+					campaignUuid: 'campaign-uuid',
+					title: 'Updated Title',
+					body: [],
+				});
+			}
+			if (String(target).endsWith('body-changed.json')) {
+				return JSON.stringify({
+					uuid: 'page-body',
+					campaignUuid: 'campaign-uuid',
+					title: 'Body Page',
+					body: [{ type: 'row', blocks: [{ text: 'New' }] }],
+				});
+			}
+			return '';
+		});
+		mocks.getCampaignPages.mockResolvedValue([
+			{
+				uuid: 'page-meta',
+				campaignUuid: 'campaign-uuid',
+				title: 'Old Title',
+				body: [],
+			},
+			{
+				uuid: 'page-body',
+				campaignUuid: 'campaign-uuid',
+				title: 'Body Page',
+				body: [],
+			},
+		]);
+
+		await deploy({ draftName: 'Feature Flag Off' });
+
+		expect(mocks.getPageDrafts).toHaveBeenCalledTimes(1);
+		expect(mocks.deployVersionedPage).not.toHaveBeenCalled();
+		expect(mocks.uploadPage).toHaveBeenCalledTimes(2);
+		const pageLoader = mocks.ora.mock.results.find(
+			(r) => r.value?.label === 'Uploading pages'
+		)?.value;
+		expect(pageLoader.succeed).toHaveBeenCalledWith(
+			'Uploaded 2 page(s) (0 unchanged skipped)'
+		);
+		expect(mocks.log).toHaveBeenCalledWith(
+			expect.stringMatching(
+				/--draft-name "Feature Flag Off" is ignored/i
+			),
+			'yellow'
+		);
+	});
+
+	test('--all-pages with versioning on still fetches remote pages so status warnings fire and metadata diffs accurately', async () => {
+		mocks.fs.existsSync.mockImplementation(
+			(target) => target !== '/repo/components'
+		);
+		mocks.getCampaign.mockResolvedValue({
+			data: {
+				uuid: 'campaign-uuid',
+				path: 'my-campaign',
+				organisationUuid: 'org-1',
+			},
+		});
+		mocks.getOrganisationCampaignVersioning.mockResolvedValue(true);
+		mocks.glob.mockResolvedValue(['campaigns/my-campaign/pages/home.json']);
+
+		const remoteHome = {
+			uuid: 'page-home',
+			campaignUuid: 'campaign-uuid',
+			path: '/',
+			title: 'Home',
+			status: 'PUBLISHED',
+			body: [{ type: 'row', blocks: [] }],
+		};
+		const localHome = {
+			...remoteHome,
+			status: 'DRAFT',
+		};
+
+		mocks.fs.readFileSync.mockImplementation((target) => {
+			if (String(target).endsWith('home.json')) {
+				return JSON.stringify(localHome);
+			}
+			return '';
+		});
+		mocks.getCampaignPages.mockResolvedValue([remoteHome]);
+		mocks.deployVersionedPage.mockResolvedValueOnce({
+			mode: 'versioned',
+			metadataUpdated: false,
+			draftAction: 'none',
+			draftName: null,
+			warnings: [
+				'Warning: Page "/" has local status DRAFT while remote is PUBLISHED. Unpublishing from the CLI is not supported with campaign versioning on; unpublish it in the Raisely editor instead.',
+			],
+		});
+
+		await deploy({ allPages: true });
+
+		expect(mocks.getCampaignPages).toHaveBeenCalledTimes(1);
+		expect(mocks.getCampaignPages).toHaveBeenCalledWith('campaign-uuid');
+		expect(mocks.deployVersionedPage).toHaveBeenCalledWith(
+			expect.objectContaining({
+				pageData: localHome,
+				remotePage: remoteHome,
+			})
+		);
+		const pageLoader = mocks.ora.mock.results.find(
+			(r) => r.value?.label === 'Uploading pages'
+		)?.value;
+		expect(pageLoader.succeed).toHaveBeenCalledWith(
+			'No page changes saved (1 status warning(s), 0 saved to draft "CLI deploy", 0 skipped)'
+		);
+		expect(mocks.log).toHaveBeenCalledWith(
+			expect.stringMatching(
+				/Unpublishing from the CLI is not supported/i
+			),
 			'yellow'
 		);
 	});

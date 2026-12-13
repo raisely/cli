@@ -482,10 +482,10 @@ describe('deployVersionedPage', () => {
 
 		mocks.api
 			.mockResolvedValueOnce({ data: { drafts: [], openDraft: null } })
+			.mockResolvedValueOnce({ data: { uuid: 'page-1' } })
 			.mockResolvedValueOnce({
 				data: { uuid: 'draft-1', name: 'Spring release' },
-			})
-			.mockResolvedValueOnce({ data: { uuid: 'page-1' } });
+			});
 
 		const result = await deployVersionedPage({
 			pageData: local,
@@ -502,6 +502,16 @@ describe('deployVersionedPage', () => {
 		});
 
 		expect(mocks.api).toHaveBeenNthCalledWith(2, {
+			path: '/pages/page-1?private=1',
+			method: 'PATCH',
+			json: {
+				data: {
+					title: 'New Title',
+					metaTitle: 'SEO Title',
+				},
+			},
+		});
+		expect(mocks.api).toHaveBeenNthCalledWith(3, {
 			path: '/pages/page-1/drafts',
 			method: 'POST',
 			json: {
@@ -512,16 +522,130 @@ describe('deployVersionedPage', () => {
 				},
 			},
 		});
-		expect(mocks.api).toHaveBeenNthCalledWith(3, {
-			path: '/pages/page-1?private=1',
-			method: 'PATCH',
-			json: {
-				data: {
-					title: 'New Title',
-					metaTitle: 'SEO Title',
-				},
-			},
+	});
+
+	test('does not write draft when metadata PATCH fails', async () => {
+		const remote = makePage({ title: 'Old Title' });
+		const local = makePage({
+			title: 'New Title',
+			body: [{ type: 'row', blocks: [{ type: 'text', text: 'Edited' }] }],
 		});
+		const metadataError = Object.assign(new Error('Invalid path'), {
+			status: 400,
+		});
+
+		mocks.api
+			.mockResolvedValueOnce({ data: { drafts: [], openDraft: null } })
+			.mockRejectedValueOnce(metadataError);
+
+		await expect(
+			deployVersionedPage({ pageData: local, remotePage: remote })
+		).rejects.toBe(metadataError);
+
+		expect(mocks.api).toHaveBeenCalledTimes(2);
+		expect(mocks.api).not.toHaveBeenCalledWith(
+			expect.objectContaining({
+				path: '/pages/page-1/drafts',
+				method: 'POST',
+			})
+		);
+	});
+
+	test('rethrows 404 from GET editions/:uuid without falling back to live uploadPage', async () => {
+		const remote = makePage();
+		const local = makePage({
+			body: [{ type: 'row', blocks: [{ type: 'text', text: 'Edited' }] }],
+		});
+		const notFoundError = Object.assign(new Error('Edition not found'), {
+			status: 404,
+			code: 'not found',
+		});
+
+		mocks.api
+			.mockResolvedValueOnce({
+				data: {
+					drafts: [
+						{ uuid: 'draft-cli', name: 'CLI deploy', lockVersion: 1 },
+					],
+					openDraft: null,
+				},
+			})
+			.mockRejectedValueOnce(notFoundError);
+
+		await expect(
+			deployVersionedPage({ pageData: local, remotePage: remote })
+		).rejects.toBe(notFoundError);
+
+		expect(mocks.api).not.toHaveBeenCalledWith(
+			expect.objectContaining({
+				path: '/pages/page-1?private=1',
+				method: 'PATCH',
+			})
+		);
+	});
+
+	test('rethrows 404 from PATCH drafts/:uuid without falling back to live uploadPage', async () => {
+		const remote = makePage();
+		const local = makePage({
+			body: [{ type: 'row', blocks: [{ type: 'text', text: 'Edited' }] }],
+		});
+		const notFoundError = Object.assign(new Error('Draft not found'), {
+			status: 404,
+			code: 'not found',
+		});
+
+		mocks.api
+			.mockResolvedValueOnce({
+				data: {
+					drafts: [
+						{ uuid: 'draft-cli', name: 'CLI deploy', lockVersion: 2 },
+					],
+					openDraft: {
+						uuid: 'draft-cli',
+						name: 'CLI deploy',
+						lockVersion: 2,
+						body: [{ type: 'row', blocks: [] }],
+					},
+				},
+			})
+			.mockRejectedValueOnce(notFoundError);
+
+		await expect(
+			deployVersionedPage({ pageData: local, remotePage: remote })
+		).rejects.toBe(notFoundError);
+
+		expect(mocks.api).not.toHaveBeenCalledWith(
+			expect.objectContaining({
+				path: '/pages/page-1?private=1',
+				method: 'PATCH',
+			})
+		);
+	});
+
+	test('rethrows 404 from POST drafts without falling back to live uploadPage', async () => {
+		const remote = makePage();
+		const local = makePage({
+			body: [{ type: 'row', blocks: [{ type: 'text', text: 'Edited' }] }],
+		});
+		const notFoundError = Object.assign(new Error('Page not found'), {
+			status: 404,
+			code: 'not found',
+		});
+
+		mocks.api
+			.mockResolvedValueOnce({ data: { drafts: [], openDraft: null } })
+			.mockRejectedValueOnce(notFoundError);
+
+		await expect(
+			deployVersionedPage({ pageData: local, remotePage: remote })
+		).rejects.toBe(notFoundError);
+
+		expect(mocks.api).not.toHaveBeenCalledWith(
+			expect.objectContaining({
+				path: '/pages/page-1?private=1',
+				method: 'PATCH',
+			})
+		);
 	});
 
 	test('falls back to classic uploadPage when draft routes return 404 (feature flag off)', async () => {

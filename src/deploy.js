@@ -21,7 +21,9 @@ import {
 	deployVersionedPage,
 	getCampaignPages,
 	getOrganisationCampaignVersioning,
+	getPageDrafts,
 	hasPageChanged,
+	isDraftRoutesUnavailableError,
 } from './actions/pages.js';
 import { loadConfig } from './config.js';
 import { getToken } from './actions/auth.js';
@@ -397,13 +399,26 @@ export default async function deploy(options = {}) {
 		const pageLoader = ora(`Uploading pages`).start();
 		const remotePagesByCampaign = new Map();
 
-		if (!options.allPages) {
-			const campaignUuids = [
-				...new Set(localPages.map((page) => page.campaignUuid)),
-			];
+		const campaignUuidsToFetch = [
+			...new Set(
+				localPages
+					.filter((page) => {
+						if (!options.allPages) return true;
+						const orgUuid =
+							campaignsByUuid.get(page.campaignUuid)
+								?.organisationUuid || config.organisationUuid;
+						return Boolean(
+							orgUuid && versioningByOrg.get(orgUuid) === true
+						);
+					})
+					.map((page) => page.campaignUuid)
+			),
+		];
+
+		if (campaignUuidsToFetch.length > 0) {
 			try {
 				await Promise.all(
-					campaignUuids.map(async (campaignUuid) => {
+					campaignUuidsToFetch.map(async (campaignUuid) => {
 						const remotePages =
 							await getCampaignPages(campaignUuid);
 						const byUuid = new Map();
@@ -430,14 +445,12 @@ export default async function deploy(options = {}) {
 			}
 		}
 
-		const pageTasks = [];
+		const pagesToDeploy = [];
 		let skippedPages = 0;
 		for (const pageData of localPages) {
-			const remotePage = !options.allPages
-				? remotePagesByCampaign
-						.get(pageData.campaignUuid)
-						?.get(pageData.uuid)
-				: undefined;
+			const remotePage = remotePagesByCampaign
+				.get(pageData.campaignUuid)
+				?.get(pageData.uuid);
 			if (!options.allPages && !hasPageChanged(remotePage, pageData)) {
 				skippedPages += 1;
 				continue;
@@ -446,7 +459,62 @@ export default async function deploy(options = {}) {
 			const orgUuid =
 				campaignsByUuid.get(pageData.campaignUuid)?.organisationUuid ||
 				config.organisationUuid;
+			pagesToDeploy.push({ pageData, remotePage, orgUuid });
+		}
 
+		const preloadedDraftsByPage = new Map();
+		const versionedOrgSamplePage = new Map();
+		for (const entry of pagesToDeploy) {
+			const { orgUuid, pageData, remotePage } = entry;
+			if (!orgUuid || versioningByOrg.get(orgUuid) !== true) {
+				continue;
+			}
+			const existing = versionedOrgSamplePage.get(orgUuid);
+			if (!existing || (!existing.remotePage && remotePage)) {
+				versionedOrgSamplePage.set(orgUuid, entry);
+			}
+		}
+
+		if (versionedOrgSamplePage.size > 0) {
+			try {
+				await Promise.all(
+					[...versionedOrgSamplePage.entries()].map(
+						async ([orgUuid, { pageData }]) => {
+							try {
+								const draftsResult = await getPageDrafts(
+									pageData.uuid
+								);
+								preloadedDraftsByPage.set(
+									pageData.uuid,
+									draftsResult
+								);
+							} catch (error) {
+								if (isDraftRoutesUnavailableError(error)) {
+									versioningByOrg.set(orgUuid, false);
+									return;
+								}
+								throw error;
+							}
+						}
+					)
+				);
+			} catch (e) {
+				pageLoader.fail('Failed to check page draft availability');
+				br();
+				log(
+					toErrorMessage(
+						e,
+						'Could not check page draft endpoints.'
+					),
+					'red'
+				);
+				process.exitCode = 1;
+				return;
+			}
+		}
+
+		const pageTasks = [];
+		for (const { pageData, remotePage, orgUuid } of pagesToDeploy) {
 			pageTasks.push(
 				limit(async () => {
 					if (orgUuid && versioningByOrg.get(orgUuid) === true) {
@@ -454,6 +522,14 @@ export default async function deploy(options = {}) {
 							pageData,
 							remotePage,
 							draftName: effectiveDraftName,
+							...(preloadedDraftsByPage.has(pageData.uuid)
+								? {
+										preloadedDrafts:
+											preloadedDraftsByPage.get(
+												pageData.uuid
+											),
+									}
+								: {}),
 						});
 						if (result.mode === 'classic-fallback') {
 							versioningByOrg.set(orgUuid, false);
@@ -520,16 +596,27 @@ export default async function deploy(options = {}) {
 					result.draftAction !== 'created' &&
 					result.draftAction !== 'updated'
 			).length;
+			const statusOnlyPages = versionedResults.filter(
+				(result) =>
+					!result.metadataUpdated &&
+					result.draftAction === 'none' &&
+					(result.warnings?.length || 0) > 0
+			).length;
 			const versionedSkippedPages = versionedResults.filter(
 				(result) =>
 					!result.metadataUpdated &&
 					(result.draftAction === 'skipped' ||
-						result.draftAction === 'none')
+						(result.draftAction === 'none' &&
+							!(result.warnings?.length > 0)))
 			).length;
 			const totalSkippedPages = skippedPages + versionedSkippedPages;
 			const pageWarnings = versionedResults.flatMap(
 				(result) => result.warnings || []
 			);
+			const statusSuffix =
+				statusOnlyPages > 0
+					? `, ${statusOnlyPages} status warning(s)`
+					: '';
 
 			if (draftSavedPages > 0) {
 				const draftLabel = formatDraftNamesLabel(
@@ -541,11 +628,15 @@ export default async function deploy(options = {}) {
 						? `, ${metadataOnlyPages} metadata-only updated`
 						: '';
 				pageLoader.succeed(
-					`Saved ${draftSavedPages} page(s) to ${draftLabel}${metaSuffix} (${totalSkippedPages} skipped)`
+					`Saved ${draftSavedPages} page(s) to ${draftLabel}${metaSuffix}${statusSuffix} (${totalSkippedPages} skipped)`
 				);
 			} else if (metadataOnlyPages > 0) {
 				pageLoader.succeed(
-					`Updated metadata for ${metadataOnlyPages} page(s) (0 saved to draft "${effectiveDraftName}", ${totalSkippedPages} skipped)`
+					`Updated metadata for ${metadataOnlyPages} page(s)${statusSuffix} (0 saved to draft "${effectiveDraftName}", ${totalSkippedPages} skipped)`
+				);
+			} else if (statusOnlyPages > 0) {
+				pageLoader.succeed(
+					`No page changes saved (${statusOnlyPages} status warning(s), 0 saved to draft "${effectiveDraftName}", ${totalSkippedPages} skipped)`
 				);
 			} else {
 				pageLoader.succeed(
