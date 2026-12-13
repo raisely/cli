@@ -13,6 +13,19 @@ const devHttpsAgent = new https.Agent({
 	rejectUnauthorized: false,
 });
 
+export class ApiError extends Error {
+	constructor(message, { status, code, subcode, field, errors, body } = {}) {
+		super(message);
+		this.name = 'ApiError';
+		this.status = status;
+		if (code !== undefined) this.code = code;
+		if (subcode !== undefined) this.subcode = subcode;
+		if (field !== undefined) this.field = field;
+		if (errors !== undefined) this.errors = errors;
+		if (body !== undefined) this.body = body;
+	}
+}
+
 function getResponseContentType(response) {
 	const rawResponseContentType = response.headers.get('Content-Type');
 	if (!rawResponseContentType) return '';
@@ -47,17 +60,19 @@ export default async function api(options) {
 						...(isJson && !options.formData
 							? {
 									'Content-Type': 'application/json',
-							  }
+								}
 							: {}),
-						...(bearer ? { Authorization: `Bearer ${bearer}` } : {}),
+						...(bearer
+							? { Authorization: `Bearer ${bearer}` }
+							: {}),
 						...options.headers,
 						'x-raisely-client': 'cli',
 					},
 					body:
 						options.method !== 'GET'
 							? (options.rawBody ??
-							  options.formData ??
-							  (options.json
+								options.formData ??
+								(options.json
 									? JSON.stringify(options.json)
 									: undefined))
 							: undefined,
@@ -81,26 +96,48 @@ export default async function api(options) {
 				const parseFormat = responseIsJSON ? 'json' : 'text';
 				const formatted = await response[parseFormat]();
 
-				if (response.status < 399) return formatted;
+				if (response.status < 400) return formatted;
 
-				const err = {
-					message: `${fetchUrl} (${
-						response.status
-					}) failed with message: ${
-						(responseIsJSON && formatted.detail) ||
-						response.statusText
-					}`,
+				const firstError =
+					responseIsJSON && Array.isArray(formatted?.errors)
+						? formatted.errors[0]
+						: undefined;
+				const detail =
+					(responseIsJSON &&
+						(formatted?.detail ||
+							firstError?.message ||
+							firstError?.detail ||
+							formatted?.message)) ||
+					response.statusText;
+				const message = `${fetchUrl} (${response.status}) failed with message: ${detail}`;
+
+				const errDetails = {
 					status: response.status,
+					body: formatted,
 				};
 
-				if (responseIsJSON && formatted) {
-					const subcode = _.get(formatted, 'errors[0].subcode');
-					if (subcode) {
-						err.subcode = subcode;
-					}
+				if (
+					responseIsJSON &&
+					formatted &&
+					typeof formatted === 'object'
+				) {
+					const code = firstError?.code ?? formatted.code;
+					const subcode =
+						firstError?.subcode ??
+						_.get(formatted, 'errors[0].subcode') ??
+						formatted.subcode;
+					const field = firstError?.field ?? formatted.field;
+					const errors = Array.isArray(formatted.errors)
+						? formatted.errors
+						: undefined;
+
+					if (code !== undefined) errDetails.code = code;
+					if (subcode !== undefined) errDetails.subcode = subcode;
+					if (field !== undefined) errDetails.field = field;
+					if (errors !== undefined) errDetails.errors = errors;
 				}
 
-				throw err;
+				throw new ApiError(message, errDetails);
 			}
 		} catch (e) {
 			if (e instanceof NotAuthenticatedError) {
@@ -114,11 +151,11 @@ export default async function api(options) {
 			}
 
 			if (e.status <= 500 && e.status !== 408) {
-				throw e.message;
+				throw e;
 			}
 
 			if (retryConfig.retry === 0) {
-				throw e.message;
+				throw e instanceof ApiError ? e : e.message;
 			}
 
 			console.error('');

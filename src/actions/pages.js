@@ -103,22 +103,79 @@ export function buildPageOverrideScript(compiledMap) {
 </script>`;
 }
 
-export const PATCHABLE_FIELDS = [
-	'body',
+export const DEFAULT_DRAFT_NAME = 'CLI deploy';
+const DRAFT_NAME_MAX_LENGTH = 50;
+const MAX_DRAFT_NAME_ATTEMPTS = 20;
+
+export const METADATA_FIELDS = [
 	'title',
 	'internalTitle',
 	'name',
 	'path',
-	'status',
 	'provider',
 	'condition',
 	'image',
+	'metaTitle',
 	'metaDescription',
 	'socialTitle',
 	'socialDescription',
 	'protected',
 	'public',
 ];
+
+export const PATCHABLE_FIELDS = ['body', ...METADATA_FIELDS, 'status'];
+
+function normalizeDraftName(name) {
+	return String(name ?? '')
+		.trim()
+		.toLowerCase();
+}
+
+function buildSuffixedDraftName(baseName, versionNumber) {
+	const suffix = ` v${versionNumber}`;
+	const maxBaseLength = Math.max(1, DRAFT_NAME_MAX_LENGTH - suffix.length);
+	const trimmedBase = String(baseName ?? DEFAULT_DRAFT_NAME)
+		.trim()
+		.slice(0, maxBaseLength)
+		.trimEnd();
+	return `${trimmedBase}${suffix}`;
+}
+
+function isNameTakenError(error) {
+	if (error?.status !== 409) return false;
+	const code = error?.code ?? error?.errors?.[0]?.code;
+	return code === 'name_taken';
+}
+
+function isDraftRoutesUnavailableError(error) {
+	if (error?.status !== 404) return false;
+	const code = error?.code ?? error?.errors?.[0]?.code;
+	return code !== 'draft_deleted';
+}
+
+/**
+ * Check whether campaign versioning is enabled for an organisation.
+ * Falls back to false on 403/404.
+ * @param {string} organisationUuid
+ * @returns {Promise<boolean>}
+ */
+export async function getOrganisationCampaignVersioning(organisationUuid) {
+	if (!organisationUuid) {
+		return false;
+	}
+	try {
+		const response = await api({
+			path: `/organisations/${organisationUuid}/campaign-versioning`,
+			method: 'GET',
+		});
+		return response?.data?.enabled === true;
+	} catch (error) {
+		if (error?.status === 403 || error?.status === 404) {
+			return false;
+		}
+		throw error;
+	}
+}
 
 /**
  * Fetch all remote pages (including body) for a campaign.
@@ -152,6 +209,294 @@ export function hasPageChanged(remotePage, localPage) {
 		}
 	}
 	return false;
+}
+
+/**
+ * Return an object containing only changed metadata fields (never body or status).
+ * @param {object | undefined} remotePage
+ * @param {object} localPage
+ * @returns {object}
+ */
+export function getChangedMetadata(remotePage, localPage) {
+	const changed = {};
+	for (const field of METADATA_FIELDS) {
+		if (localPage[field] === undefined) {
+			continue;
+		}
+		if (!remotePage || !_.isEqual(remotePage[field], localPage[field])) {
+			changed[field] = localPage[field];
+		}
+	}
+	return changed;
+}
+
+/**
+ * PATCH /v3/pages/:uuid with only changed metadata fields (no body or status).
+ * @param {string} uuid
+ * @param {object} metadata
+ */
+export async function uploadPageMetadata(uuid, metadata) {
+	if (!uuid) {
+		throw new Error('Page JSON must include uuid to deploy');
+	}
+	return await api({
+		path: `/pages/${uuid}?private=1`,
+		method: 'PATCH',
+		json: { data: metadata },
+	});
+}
+
+/**
+ * Fetch open drafts (and openDraft with body when available) for a page.
+ * @param {string} pageUuid
+ * @returns {Promise<{ drafts: Array<object>, openDraft: object | null }>}
+ */
+export async function getPageDrafts(pageUuid) {
+	const response = await api({
+		path: `/pages/${pageUuid}/drafts`,
+		method: 'GET',
+	});
+	const data = response?.data;
+	if (Array.isArray(data)) {
+		return { drafts: data, openDraft: null };
+	}
+	return {
+		drafts: Array.isArray(data?.drafts) ? data.drafts : [],
+		openDraft: data?.openDraft ?? null,
+	};
+}
+
+/**
+ * Fetch a single page edition (including body and lockVersion).
+ * @param {string} pageUuid
+ * @param {string} editionUuid
+ * @returns {Promise<object | undefined>}
+ */
+export async function getPageEdition(pageUuid, editionUuid) {
+	const response = await api({
+		path: `/pages/${pageUuid}/editions/${editionUuid}`,
+		method: 'GET',
+	});
+	return response?.data;
+}
+
+/**
+ * Save local page body to a reusable draft (creating or updating in place).
+ * Skips the PATCH when the existing draft already has an identical body.
+ * Retries with a suffixed name on 409 name_taken when creating a draft.
+ * @param {string} pageUuid
+ * @param {{ body: any, title?: string, draftName?: string }} options
+ */
+export async function savePageDraft(
+	pageUuid,
+	{ body, title, draftName = DEFAULT_DRAFT_NAME }
+) {
+	const resolvedName =
+		typeof draftName === 'string' && draftName.trim()
+			? draftName.trim()
+			: DEFAULT_DRAFT_NAME;
+
+	const { drafts, openDraft } = await getPageDrafts(pageUuid);
+	const targetKey = normalizeDraftName(resolvedName);
+	const existingDraft = drafts.find(
+		(draft) => normalizeDraftName(draft?.name) === targetKey
+	);
+
+	if (existingDraft) {
+		let existingBody = existingDraft.body;
+		let lockVersion = existingDraft.lockVersion;
+
+		if (existingBody === undefined) {
+			if (
+				openDraft &&
+				openDraft.uuid === existingDraft.uuid &&
+				openDraft.body !== undefined
+			) {
+				existingBody = openDraft.body;
+				if (openDraft.lockVersion !== undefined) {
+					lockVersion = openDraft.lockVersion;
+				}
+			} else {
+				const edition = await getPageEdition(
+					pageUuid,
+					existingDraft.uuid
+				);
+				existingBody = edition?.body;
+				if (edition?.lockVersion !== undefined) {
+					lockVersion = edition.lockVersion;
+				}
+			}
+		}
+
+		if (_.isEqual(existingBody, body)) {
+			return {
+				action: 'skipped',
+				draftName: existingDraft.name || resolvedName,
+				draftUuid: existingDraft.uuid,
+			};
+		}
+
+		const patchData = {
+			body,
+			...(title !== undefined ? { title } : {}),
+			lockVersion,
+		};
+
+		await api({
+			path: `/pages/${pageUuid}/drafts/${existingDraft.uuid}`,
+			method: 'PATCH',
+			json: { data: patchData },
+		});
+
+		return {
+			action: 'updated',
+			draftName: existingDraft.name || resolvedName,
+			draftUuid: existingDraft.uuid,
+		};
+	}
+
+	const triedNames = new Set();
+	let candidateName = resolvedName;
+	let suffixVersion = 2;
+
+	for (let attempt = 0; attempt < MAX_DRAFT_NAME_ATTEMPTS; attempt++) {
+		triedNames.add(normalizeDraftName(candidateName));
+		try {
+			const postData = {
+				name: candidateName,
+				body,
+				...(title !== undefined ? { title } : {}),
+			};
+			const created = await api({
+				path: `/pages/${pageUuid}/drafts`,
+				method: 'POST',
+				json: { data: postData },
+			});
+			return {
+				action: 'created',
+				draftName: created?.data?.name || candidateName,
+				draftUuid: created?.data?.uuid,
+			};
+		} catch (error) {
+			if (
+				!isNameTakenError(error) ||
+				attempt === MAX_DRAFT_NAME_ATTEMPTS - 1
+			) {
+				throw error;
+			}
+
+			const suggested =
+				error?.body?.suggestedName ||
+				error?.body?.more?.suggestedName ||
+				error?.body?.data?.suggestedName;
+			if (
+				typeof suggested === 'string' &&
+				suggested.trim() &&
+				!triedNames.has(normalizeDraftName(suggested))
+			) {
+				candidateName = suggested.trim();
+			} else {
+				while (
+					triedNames.has(
+						normalizeDraftName(
+							buildSuffixedDraftName(resolvedName, suffixVersion)
+						)
+					)
+				) {
+					suffixVersion += 1;
+				}
+				candidateName = buildSuffixedDraftName(
+					resolvedName,
+					suffixVersion
+				);
+				suffixVersion += 1;
+			}
+		}
+	}
+}
+
+/**
+ * Deploy a page when campaign versioning is enabled:
+ * - Saves body changes to a reusable draft (never live).
+ * - Saves changed metadata fields via PATCH /pages/:uuid without body or status.
+ * - Never sends status or calls unpublish; emits warnings for status mismatches.
+ * - Falls back to classic uploadPage if draft endpoints return 404 (feature flag off).
+ * @param {{ pageData: object, remotePage?: object, draftName?: string }} options
+ */
+export async function deployVersionedPage({
+	pageData,
+	remotePage,
+	draftName = DEFAULT_DRAFT_NAME,
+}) {
+	if (!pageData?.uuid) {
+		throw new Error('Page JSON must include uuid to deploy');
+	}
+
+	const changedMetadata = getChangedMetadata(remotePage, pageData);
+	const bodyChanged =
+		pageData.body !== undefined &&
+		(!remotePage || !_.isEqual(remotePage.body, pageData.body));
+
+	const warnings = [];
+	const pageLabel = pageData.path || pageData.title || pageData.uuid;
+	const localStatus =
+		typeof pageData.status === 'string'
+			? pageData.status.toUpperCase()
+			: undefined;
+	const remoteStatus =
+		typeof remotePage?.status === 'string'
+			? remotePage.status.toUpperCase()
+			: undefined;
+
+	if (localStatus === 'DRAFT' && remoteStatus === 'PUBLISHED') {
+		warnings.push(
+			`Warning: Page "${pageLabel}" has local status DRAFT while remote is PUBLISHED. Unpublishing from the CLI is not supported with campaign versioning on; unpublish it in the Raisely editor instead.`
+		);
+	} else if (localStatus === 'PUBLISHED' && remoteStatus === 'DRAFT') {
+		warnings.push(
+			`Note: Page "${pageLabel}" has local status PUBLISHED while remote is DRAFT. Changes are saved to a draft; the page remains offline until published in the Raisely editor or with --publish.`
+		);
+	}
+
+	let draftAction = 'none';
+	let usedDraftName = null;
+
+	if (bodyChanged) {
+		try {
+			const draftResult = await savePageDraft(pageData.uuid, {
+				body: pageData.body,
+				title: pageData.title ?? remotePage?.title,
+				draftName,
+			});
+			draftAction = draftResult.action;
+			usedDraftName = draftResult.draftName;
+		} catch (error) {
+			if (isDraftRoutesUnavailableError(error)) {
+				await uploadPage(pageData);
+				return {
+					mode: 'classic-fallback',
+					metadataUpdated: false,
+					draftAction: 'none',
+					draftName: null,
+					warnings: [],
+				};
+			}
+			throw error;
+		}
+	}
+
+	const metadataUpdated = Object.keys(changedMetadata).length > 0;
+	if (metadataUpdated) {
+		await uploadPageMetadata(pageData.uuid, changedMetadata);
+	}
+
+	return {
+		mode: 'versioned',
+		metadataUpdated,
+		draftAction,
+		draftName: usedDraftName,
+		warnings,
+	};
 }
 
 /**

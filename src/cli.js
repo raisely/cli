@@ -35,7 +35,9 @@ function actionBuilder(moduleLoader, commandName) {
 function parsePort(value) {
 	const port = Number(value);
 	if (!Number.isInteger(port) || port < 1 || port > 65535) {
-		throw new InvalidArgumentError('Port must be an integer between 1 and 65535');
+		throw new InvalidArgumentError(
+			'Port must be an integer between 1 and 65535'
+		);
 	}
 	return port;
 }
@@ -99,6 +101,10 @@ export async function cli() {
 			'Deploy without asking for confirmation (non-interactive)'
 		)
 		.option('--all-pages', 'Upload every local page even when unchanged')
+		.option(
+			'--draft-name <name>',
+			'Name of the reusable draft to save page changes to when campaign versioning is enabled (default: "CLI deploy")'
+		)
 		.action(deploy);
 
 	program
@@ -132,7 +138,12 @@ export async function cli() {
 			'--uuid <uuid>',
 			'Open a specific campaign by UUID (skips the campaign picker)'
 		)
-		.option('--port <port>', 'Override the local server port', parsePort, 8015)
+		.option(
+			'--port <port>',
+			'Override the local server port',
+			parsePort,
+			8015
+		)
 		.option('--no-open', 'Do not open a browser window')
 		.action(local);
 
@@ -140,7 +151,10 @@ export async function cli() {
 		.command('list')
 		.description('List all campaigns in your organisation (Name, Uuid)')
 		.option('--json', 'Output as JSON (forces machine format)')
-		.option('--tsv', 'Output as tab-separated values (forces machine format)')
+		.option(
+			'--tsv',
+			'Output as tab-separated values (forces machine format)'
+		)
 		.action(list);
 
 	program
