@@ -15,7 +15,11 @@ import {
 	getLegacyLayoutRefusalMessage,
 } from './actions/layout.js';
 import { updateComponentFile } from './actions/components.js';
-import { uploadPage } from './actions/pages.js';
+import {
+	uploadPage,
+	getCampaignPages,
+	hasPageChanged,
+} from './actions/pages.js';
 import { loadConfig } from './config.js';
 import { getToken } from './actions/auth.js';
 import { validateCampaignSass, validateComponent } from './actions/validate.js';
@@ -178,7 +182,8 @@ export default async function deploy(options = {}) {
 			{
 				type: 'confirm',
 				name: 'confirm',
-				message: 'Are you sure you want to continue?',
+				message:
+					'Page edits go live immediately and overwrite the current live version without keeping version history. Are you sure you want to continue?',
 			},
 		]);
 
@@ -282,7 +287,7 @@ export default async function deploy(options = {}) {
 		cwd,
 	});
 
-	const pageTasks = [];
+	const localPages = [];
 	for (const file of pageFiles) {
 		const fullPath = path.join(cwd, file);
 		const pageData = JSON.parse(fs.readFileSync(fullPath, 'utf8'));
@@ -295,17 +300,68 @@ export default async function deploy(options = {}) {
 		) {
 			continue;
 		}
-		pageTasks.push(limit(() => uploadPage(pageData)));
+		localPages.push(pageData);
 	}
 
 	let pageRejected = [];
-	if (pageTasks.length > 0) {
+	if (localPages.length > 0) {
 		const pageLoader = ora(`Uploading pages`).start();
+		const remotePagesByCampaign = new Map();
+
+		if (!options.allPages) {
+			const campaignUuids = [
+				...new Set(localPages.map((page) => page.campaignUuid)),
+			];
+			try {
+				await Promise.all(
+					campaignUuids.map(async (campaignUuid) => {
+						const remotePages =
+							await getCampaignPages(campaignUuid);
+						const byUuid = new Map();
+						for (const remotePage of remotePages) {
+							if (remotePage?.uuid) {
+								byUuid.set(remotePage.uuid, remotePage);
+							}
+						}
+						remotePagesByCampaign.set(campaignUuid, byUuid);
+					})
+				);
+			} catch (e) {
+				pageLoader.fail('Failed to fetch remote pages');
+				br();
+				log(
+					toErrorMessage(
+						e,
+						'Could not fetch remote pages for comparison.'
+					),
+					'red'
+				);
+				process.exitCode = 1;
+				return;
+			}
+		}
+
+		const pageTasks = [];
+		let skippedPages = 0;
+		for (const pageData of localPages) {
+			if (!options.allPages) {
+				const remotePage = remotePagesByCampaign
+					.get(pageData.campaignUuid)
+					?.get(pageData.uuid);
+				if (!hasPageChanged(remotePage, pageData)) {
+					skippedPages += 1;
+					continue;
+				}
+			}
+			pageTasks.push(limit(() => uploadPage(pageData)));
+		}
+
 		const pageResults = await Promise.allSettled(pageTasks);
 
 		pageRejected = pageResults
 			.filter((result) => result.status === 'rejected')
 			.map((result) => result.reason);
+		const uploadedPages = pageResults.length - pageRejected.length;
 
 		if (pageRejected.length > 0) {
 			pageLoader.warn(
@@ -314,8 +370,18 @@ export default async function deploy(options = {}) {
 			pageRejected.forEach((err) => {
 				log(err, 'red');
 			});
+		} else if (skippedPages > 0 && uploadedPages === 0) {
+			pageLoader.succeed(
+				`Pages up to date (0 uploaded, ${skippedPages} unchanged skipped)`
+			);
+		} else if (skippedPages > 0) {
+			pageLoader.succeed(
+				`Uploaded ${uploadedPages} page(s) (${skippedPages} unchanged skipped)`
+			);
 		} else {
-			pageLoader.succeed();
+			pageLoader.succeed(
+				`Uploaded ${uploadedPages} page(s) (0 unchanged skipped)`
+			);
 		}
 	}
 

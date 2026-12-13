@@ -31,6 +31,7 @@ const mocks = vi.hoisted(() => {
 		updateComponentConfig: vi.fn(),
 		updateComponentFile: vi.fn(),
 		uploadPage: vi.fn(),
+		getCampaignPages: vi.fn(),
 		validateCampaignSass: vi.fn(),
 		validateComponent: vi.fn(),
 		inquirerPrompt: vi.fn(),
@@ -94,9 +95,14 @@ vi.mock('../src/actions/components.js', () => ({
 	updateComponentFile: mocks.updateComponentFile,
 }));
 
-vi.mock('../src/actions/pages.js', () => ({
-	uploadPage: mocks.uploadPage,
-}));
+vi.mock('../src/actions/pages.js', async () => {
+	const actual = await vi.importActual('../src/actions/pages.js');
+	return {
+		...actual,
+		uploadPage: mocks.uploadPage,
+		getCampaignPages: mocks.getCampaignPages,
+	};
+});
 
 vi.mock('../src/actions/validate.js', () => ({
 	validateCampaignSass: mocks.validateCampaignSass,
@@ -130,6 +136,7 @@ function setDefaultMocks() {
 	mocks.updateComponentConfig.mockResolvedValue(undefined);
 	mocks.updateComponentFile.mockResolvedValue(undefined);
 	mocks.uploadPage.mockResolvedValue(undefined);
+	mocks.getCampaignPages.mockResolvedValue([]);
 	mocks.validateCampaignSass.mockResolvedValue({ ok: true });
 	mocks.validateComponent.mockResolvedValue({ ok: true });
 	mocks.inquirerPrompt.mockResolvedValue({ confirm: true });
@@ -392,5 +399,228 @@ describe('deploy command', () => {
 				campaignUuid: 'campaign-uuid',
 			})
 		);
+	});
+
+	test('fetches campaign remote pages once and skips all unchanged pages', async () => {
+		mocks.fs.existsSync.mockImplementation(
+			(target) => target !== '/repo/components'
+		);
+		mocks.glob.mockResolvedValue([
+			'campaigns/my-campaign/pages/home.json',
+			'campaigns/my-campaign/pages/about.json',
+		]);
+
+		const homePage = {
+			uuid: 'page-home',
+			campaignUuid: 'campaign-uuid',
+			path: '/',
+			title: 'Home',
+			status: 'PUBLISHED',
+			body: [{ type: 'row', blocks: [] }],
+		};
+		const aboutPage = {
+			uuid: 'page-about',
+			campaignUuid: 'campaign-uuid',
+			path: '/about',
+			title: 'About',
+			status: 'PUBLISHED',
+			body: [{ type: 'row', blocks: [{ type: 'text', text: 'Hi' }] }],
+		};
+
+		mocks.fs.readFileSync.mockImplementation((target) => {
+			if (String(target).endsWith('home.json')) {
+				return JSON.stringify(homePage);
+			}
+			if (String(target).endsWith('about.json')) {
+				return JSON.stringify(aboutPage);
+			}
+			return '';
+		});
+		mocks.getCampaignPages.mockResolvedValue([
+			{ ...homePage, public: true },
+			{ ...aboutPage, public: true },
+		]);
+
+		await deploy({});
+
+		expect(mocks.getCampaignPages).toHaveBeenCalledTimes(1);
+		expect(mocks.getCampaignPages).toHaveBeenCalledWith('campaign-uuid');
+		expect(mocks.uploadPage).not.toHaveBeenCalled();
+
+		const pageLoader = mocks.ora.mock.results.find(
+			(r) => r.value?.label === 'Uploading pages'
+		)?.value;
+		expect(pageLoader.succeed).toHaveBeenCalledWith(
+			'Pages up to date (0 uploaded, 2 unchanged skipped)'
+		);
+	});
+
+	test('uploads pages with changed body, metadata, or status and skips unchanged pages', async () => {
+		mocks.fs.existsSync.mockImplementation(
+			(target) => target !== '/repo/components'
+		);
+		mocks.glob.mockResolvedValue([
+			'campaigns/my-campaign/pages/unchanged.json',
+			'campaigns/my-campaign/pages/body-changed.json',
+			'campaigns/my-campaign/pages/meta-changed.json',
+			'campaigns/my-campaign/pages/status-changed.json',
+		]);
+
+		const base = (uuid, overrides = {}) => ({
+			uuid,
+			campaignUuid: 'campaign-uuid',
+			path: `/${uuid}`,
+			title: `Title ${uuid}`,
+			metaDescription: 'Original meta',
+			status: 'PUBLISHED',
+			body: [{ type: 'row', blocks: [{ type: 'text', text: 'Same' }] }],
+			...overrides,
+		});
+
+		const remotePages = [
+			base('unchanged'),
+			base('body-changed'),
+			base('meta-changed'),
+			base('status-changed'),
+		];
+
+		const localFiles = {
+			'unchanged.json': base('unchanged'),
+			'body-changed.json': base('body-changed', {
+				body: [
+					{ type: 'row', blocks: [{ type: 'text', text: 'Edited' }] },
+				],
+			}),
+			'meta-changed.json': base('meta-changed', {
+				metaDescription: 'Updated meta',
+			}),
+			'status-changed.json': base('status-changed', {
+				status: 'DRAFT',
+			}),
+		};
+
+		mocks.fs.readFileSync.mockImplementation((target) => {
+			for (const [fileName, page] of Object.entries(localFiles)) {
+				if (String(target).endsWith(fileName)) {
+					return JSON.stringify(page);
+				}
+			}
+			return '';
+		});
+		mocks.getCampaignPages.mockResolvedValue(remotePages);
+
+		await deploy({});
+
+		expect(mocks.getCampaignPages).toHaveBeenCalledTimes(1);
+		expect(mocks.uploadPage).toHaveBeenCalledTimes(3);
+		const uploadedUuids = mocks.uploadPage.mock.calls.map(
+			([page]) => page.uuid
+		);
+		expect(uploadedUuids).toEqual([
+			'body-changed',
+			'meta-changed',
+			'status-changed',
+		]);
+
+		const pageLoader = mocks.ora.mock.results.find(
+			(r) => r.value?.label === 'Uploading pages'
+		)?.value;
+		expect(pageLoader.succeed).toHaveBeenCalledWith(
+			'Uploaded 3 page(s) (1 unchanged skipped)'
+		);
+	});
+
+	test('--all-pages uploads every local page even when unchanged', async () => {
+		mocks.fs.existsSync.mockImplementation(
+			(target) => target !== '/repo/components'
+		);
+		mocks.glob.mockResolvedValue([
+			'campaigns/my-campaign/pages/home.json',
+			'campaigns/my-campaign/pages/about.json',
+		]);
+
+		const homePage = {
+			uuid: 'page-home',
+			campaignUuid: 'campaign-uuid',
+			path: '/',
+			title: 'Home',
+			status: 'PUBLISHED',
+			body: [],
+		};
+		const aboutPage = {
+			uuid: 'page-about',
+			campaignUuid: 'campaign-uuid',
+			path: '/about',
+			title: 'About',
+			status: 'PUBLISHED',
+			body: [],
+		};
+
+		mocks.fs.readFileSync.mockImplementation((target) => {
+			if (String(target).endsWith('home.json')) {
+				return JSON.stringify(homePage);
+			}
+			if (String(target).endsWith('about.json')) {
+				return JSON.stringify(aboutPage);
+			}
+			return '';
+		});
+		mocks.getCampaignPages.mockResolvedValue([homePage, aboutPage]);
+
+		await deploy({ allPages: true });
+
+		expect(mocks.getCampaignPages).not.toHaveBeenCalled();
+		expect(mocks.uploadPage).toHaveBeenCalledTimes(2);
+
+		const pageLoader = mocks.ora.mock.results.find(
+			(r) => r.value?.label === 'Uploading pages'
+		)?.value;
+		expect(pageLoader.succeed).toHaveBeenCalledWith(
+			'Uploaded 2 page(s) (0 unchanged skipped)'
+		);
+	});
+
+	test('fails gracefully when fetching remote pages fails', async () => {
+		mocks.fs.existsSync.mockImplementation(
+			(target) => target !== '/repo/components'
+		);
+		mocks.glob.mockResolvedValue(['campaigns/my-campaign/pages/home.json']);
+		mocks.fs.readFileSync.mockImplementation((target) => {
+			if (String(target).endsWith('home.json')) {
+				return JSON.stringify({
+					uuid: 'page-1',
+					campaignUuid: 'campaign-uuid',
+					body: [],
+				});
+			}
+			return '';
+		});
+		mocks.getCampaignPages.mockRejectedValue(new Error('API timeout'));
+
+		await deploy({});
+
+		expect(mocks.uploadPage).not.toHaveBeenCalled();
+		expect(process.exitCode).toBe(1);
+		expect(mocks.log).toHaveBeenCalledWith('API timeout', 'red');
+	});
+
+	test('interactive classic mode confirmation warns that page edits go live immediately without history', async () => {
+		mocks.loadConfig.mockResolvedValue({
+			campaigns: ['campaign-uuid'],
+			cli: false,
+		});
+		mocks.inquirerPrompt.mockResolvedValue({ confirm: false });
+
+		await deploy({});
+
+		expect(mocks.inquirerPrompt).toHaveBeenCalledTimes(1);
+		const [questions] = mocks.inquirerPrompt.mock.calls[0];
+		expect(questions[0].type).toBe('confirm');
+		expect(questions[0].message).toMatch(/go live immediately/i);
+		expect(questions[0].message).toMatch(/overwrite/i);
+		expect(questions[0].message).toMatch(/without.*history/i);
+		expect(mocks.uploadStyles).not.toHaveBeenCalled();
+		expect(mocks.uploadPage).not.toHaveBeenCalled();
+		expect(mocks.log).toHaveBeenCalledWith('Deploy aborted', 'red');
 	});
 });
