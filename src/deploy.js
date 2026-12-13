@@ -28,6 +28,21 @@ function formatValidationErrors(errors) {
 	return errors.map(({ context, error }) => `${context}: ${error}`);
 }
 
+function formatDeployFailureSummary(componentFailureCount, pageFailureCount) {
+	const parts = [];
+	if (componentFailureCount > 0) {
+		parts.push(
+			`${componentFailureCount} ${componentFailureCount === 1 ? 'component' : 'components'}`
+		);
+	}
+	if (pageFailureCount > 0) {
+		parts.push(
+			`${pageFailureCount} ${pageFailureCount === 1 ? 'page' : 'pages'}`
+		);
+	}
+	return `Deploy failed: ${parts.join(' and ')} failed to upload.`;
+}
+
 function normalizeValidationResult(result, fallbackError) {
 	if (
 		result &&
@@ -385,9 +400,17 @@ export default async function deploy(options = {}) {
 		}
 	}
 
-	if (rejected.length === 0 && pageRejected.length === 0) {
-		await informUpdate();
+	if (rejected.length > 0 || pageRejected.length > 0) {
+		br();
+		log(
+			formatDeployFailureSummary(rejected.length, pageRejected.length),
+			'red'
+		);
+		process.exitCode = 1;
+		return;
 	}
+
+	await informUpdate();
 	br();
 	log(`All done!`, 'green');
 }
