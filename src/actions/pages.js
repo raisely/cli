@@ -159,6 +159,11 @@ export function isDraftPublishedError(error) {
 	return getErrorCode(error) === 'draft_published';
 }
 
+export function isStaleBaseError(error) {
+	if (error?.status !== 409) return false;
+	return getErrorCode(error) === 'stale_base';
+}
+
 export function isDraftConflictError(error) {
 	if (error?.status !== 409) return false;
 	const code = getErrorCode(error);
@@ -445,6 +450,33 @@ export async function updatePageDraft(
 }
 
 /**
+ * Publish an existing page draft via POST /v3/pages/:uuid/drafts/:draftUuid/publish.
+ * @param {string} pageUuid
+ * @param {string} draftUuid
+ * @param {{ lockVersion: number, confirmStale?: boolean }} options
+ */
+export async function publishPageDraft(
+	pageUuid,
+	draftUuid,
+	{ lockVersion, confirmStale = false } = {}
+) {
+	const postData = {
+		lockVersion,
+		confirmStale: Boolean(confirmStale),
+	};
+
+	return await api({
+		path: `/pages/${pageUuid}/drafts/${draftUuid}/publish`,
+		method: 'POST',
+		json: { data: postData },
+	});
+}
+
+function formatStaleBaseErrorMessage(pageLabel, draftName) {
+	return `Failed to publish page "${pageLabel}" (draft "${draftName}"): another version was published after this draft was created. Re-run with --publish --confirm-stale to publish anyway.`;
+}
+
+/**
  * Save local page body to a reusable draft (creating or updating in place).
  * Skips the PATCH when the existing draft already has an identical body.
  * Retries with a suffixed name on 409 name_taken when creating a draft.
@@ -533,10 +565,11 @@ export async function savePageDraft(
 				action: 'skipped',
 				draftName: existingDraft.name || resolvedName,
 				draftUuid: existingDraft.uuid,
+				lockVersion,
 			};
 		}
 
-		await updatePageDraft(pageUuid, existingDraft.uuid, {
+		const updated = await updatePageDraft(pageUuid, existingDraft.uuid, {
 			body,
 			title,
 			lockVersion,
@@ -546,6 +579,7 @@ export async function savePageDraft(
 			action: 'updated',
 			draftName: existingDraft.name || resolvedName,
 			draftUuid: existingDraft.uuid,
+			lockVersion: updated.lockVersion ?? lockVersion,
 		};
 	}
 
@@ -554,6 +588,7 @@ export async function savePageDraft(
 			action: 'none',
 			draftName: null,
 			draftUuid: null,
+			lockVersion: null,
 		};
 	}
 
@@ -566,22 +601,26 @@ export async function savePageDraft(
 		action: created.action,
 		draftName: created.draftName,
 		draftUuid: created.draftUuid,
+		lockVersion: created.lockVersion,
 	};
 }
 
 /**
  * Deploy a page when campaign versioning is enabled:
- * - Saves body changes to a reusable draft (never live).
+ * - Saves body changes to a reusable draft (never live unless publish is true).
+ * - When publish is true, publishes the created, updated, or matching open draft.
  * - Saves changed metadata fields via PATCH /pages/:uuid without body or status.
  * - Never sends status or calls unpublish; emits warnings for status mismatches.
  * - Falls back to classic uploadPage if draft endpoints return 404 (feature flag off).
- * @param {{ pageData: object, remotePage?: object, draftName?: string }} options
+ * @param {{ pageData: object, remotePage?: object, draftName?: string, preloadedDrafts?: object, publish?: boolean, confirmStale?: boolean }} options
  */
 export async function deployVersionedPage({
 	pageData,
 	remotePage,
 	draftName = DEFAULT_DRAFT_NAME,
 	preloadedDrafts,
+	publish = false,
+	confirmStale = false,
 }) {
 	if (!pageData?.uuid) {
 		throw new Error('Page JSON must include uuid to deploy');
@@ -591,13 +630,6 @@ export async function deployVersionedPage({
 	const bodyChanged =
 		pageData.body !== undefined &&
 		(!remotePage || !_.isEqual(remotePage.body, pageData.body));
-	const shouldSyncExistingDraft =
-		!bodyChanged &&
-		pageData.body !== undefined &&
-		(remotePage?.hasDrafts === true || Boolean(preloadedDrafts));
-	const needsDraftCheck = bodyChanged || shouldSyncExistingDraft;
-
-	const warnings = [];
 	const pageLabel = pageData.path || pageData.title || pageData.uuid;
 	const localStatus =
 		typeof pageData.status === 'string'
@@ -607,14 +639,24 @@ export async function deployVersionedPage({
 		typeof remotePage?.status === 'string'
 			? remotePage.status.toUpperCase()
 			: undefined;
+	const shouldPublishOffsitePage =
+		publish &&
+		localStatus === 'PUBLISHED' &&
+		remoteStatus === 'DRAFT' &&
+		pageData.body !== undefined;
+	const shouldSyncExistingDraft =
+		!bodyChanged &&
+		!shouldPublishOffsitePage &&
+		pageData.body !== undefined &&
+		(remotePage?.hasDrafts === true || Boolean(preloadedDrafts));
+	const needsDraftCheck =
+		bodyChanged || shouldPublishOffsitePage || shouldSyncExistingDraft;
+
+	const warnings = [];
 
 	if (localStatus === 'DRAFT' && remoteStatus === 'PUBLISHED') {
 		warnings.push(
 			`Warning: Page "${pageLabel}" has local status DRAFT while remote is PUBLISHED. Unpublishing from the CLI is not supported with campaign versioning on; unpublish it in the Raisely editor instead.`
-		);
-	} else if (localStatus === 'PUBLISHED' && remoteStatus === 'DRAFT') {
-		warnings.push(
-			`Note: Page "${pageLabel}" has local status PUBLISHED while remote is DRAFT. Changes are saved to a draft; the page remains offline until published in the Raisely editor or with --publish.`
 		);
 	}
 
@@ -632,6 +674,7 @@ export async function deployVersionedPage({
 					metadataUpdated: false,
 					draftAction: 'none',
 					draftName: null,
+					published: false,
 					warnings: [],
 				};
 			}
@@ -646,6 +689,7 @@ export async function deployVersionedPage({
 
 	let draftAction = 'none';
 	let usedDraftName = null;
+	let published = false;
 
 	if (needsDraftCheck) {
 		const draftResult = await savePageDraft(pageData.uuid, {
@@ -653,10 +697,40 @@ export async function deployVersionedPage({
 			title: pageData.title ?? remotePage?.title,
 			draftName,
 			preloadedDrafts: draftsResult,
-			updateOnly: !bodyChanged,
+			updateOnly: !bodyChanged && !shouldPublishOffsitePage,
 		});
 		draftAction = draftResult.action;
 		usedDraftName = draftResult.draftName;
+
+		if (publish && draftResult.draftUuid) {
+			try {
+				await publishPageDraft(pageData.uuid, draftResult.draftUuid, {
+					lockVersion: draftResult.lockVersion,
+					confirmStale,
+				});
+				published = true;
+			} catch (error) {
+				if (isStaleBaseError(error) && !confirmStale) {
+					const staleError = new Error(
+						formatStaleBaseErrorMessage(
+							pageLabel,
+							usedDraftName || draftName
+						)
+					);
+					staleError.status = 409;
+					staleError.code = 'stale_base';
+					staleError.cause = error;
+					throw staleError;
+				}
+				throw error;
+			}
+		}
+	}
+
+	if (!published && localStatus === 'PUBLISHED' && remoteStatus === 'DRAFT') {
+		warnings.push(
+			`Note: Page "${pageLabel}" has local status PUBLISHED while remote is DRAFT. Changes are saved to a draft; the page remains offline until published in the Raisely editor or with --publish.`
+		);
 	}
 
 	return {
@@ -664,6 +738,7 @@ export async function deployVersionedPage({
 		metadataUpdated,
 		draftAction,
 		draftName: usedDraftName,
+		published,
 		warnings,
 	};
 }

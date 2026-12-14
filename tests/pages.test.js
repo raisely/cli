@@ -20,6 +20,8 @@ import {
 	isBodyBlockedByVersioningError,
 	isDraftConflictError,
 	isDraftPublishedError,
+	isStaleBaseError,
+	publishPageDraft,
 	savePageDraft,
 	updatePageDraft,
 	uploadPage,
@@ -333,6 +335,7 @@ describe('savePageDraft', () => {
 			action: 'updated',
 			draftName: 'CLI deploy',
 			draftUuid: 'draft-1',
+			lockVersion: 4,
 		});
 		expect(mocks.api).toHaveBeenCalledTimes(2);
 		expect(mocks.api).toHaveBeenNthCalledWith(2, {
@@ -375,6 +378,7 @@ describe('savePageDraft', () => {
 			action: 'skipped',
 			draftName: 'CLI deploy',
 			draftUuid: 'draft-1',
+			lockVersion: 2,
 		});
 		expect(mocks.api).toHaveBeenCalledTimes(1);
 	});
@@ -420,6 +424,7 @@ describe('savePageDraft', () => {
 			action: 'skipped',
 			draftName: 'CLI deploy',
 			draftUuid: 'draft-cli',
+			lockVersion: 5,
 		});
 		expect(mocks.api).toHaveBeenCalledTimes(2);
 		expect(mocks.api).toHaveBeenNthCalledWith(2, {
@@ -504,6 +509,7 @@ describe('deployVersionedPage', () => {
 			metadataUpdated: true,
 			draftAction: 'created',
 			draftName: 'Spring release',
+			published: false,
 			warnings: [],
 		});
 
@@ -792,6 +798,7 @@ describe('deployVersionedPage', () => {
 			metadataUpdated: false,
 			draftAction: 'updated',
 			draftName: 'CLI deploy',
+			published: false,
 			warnings: [],
 		});
 		expect(mocks.api).toHaveBeenNthCalledWith(1, {
@@ -846,6 +853,7 @@ describe('deployVersionedPage', () => {
 			metadataUpdated: false,
 			draftAction: 'none',
 			draftName: null,
+			published: false,
 			warnings: [],
 		});
 		expect(mocks.api).toHaveBeenCalledTimes(1);
@@ -885,6 +893,7 @@ describe('deployVersionedPage', () => {
 			action: 'updated',
 			draftName: 'CLI deploy v3',
 			draftUuid: 'draft-v3',
+			lockVersion: 3,
 		});
 		expect(mocks.api).toHaveBeenNthCalledWith(2, {
 			path: '/pages/page-1/drafts/draft-v3',
@@ -921,6 +930,351 @@ describe('deployVersionedPage', () => {
 			path: '/pages/missing-page-uuid/drafts',
 			method: 'GET',
 		});
+	});
+
+	test('creates a draft and publishes it when publish is true', async () => {
+		const remote = makePage();
+		const local = makePage({
+			body: [{ type: 'row', blocks: [{ type: 'text', text: 'Live v2' }] }],
+		});
+
+		mocks.api
+			.mockResolvedValueOnce({ data: { drafts: [], openDraft: null } })
+			.mockResolvedValueOnce({
+				data: {
+					uuid: 'draft-1',
+					name: 'CLI deploy',
+					lockVersion: 1,
+				},
+			})
+			.mockResolvedValueOnce({
+				data: { uuid: 'page-1', status: 'PUBLISHED' },
+			});
+
+		const result = await deployVersionedPage({
+			pageData: local,
+			remotePage: remote,
+			publish: true,
+		});
+
+		expect(result).toEqual({
+			mode: 'versioned',
+			metadataUpdated: false,
+			draftAction: 'created',
+			draftName: 'CLI deploy',
+			published: true,
+			warnings: [],
+		});
+		expect(mocks.api).toHaveBeenNthCalledWith(3, {
+			path: '/pages/page-1/drafts/draft-1/publish',
+			method: 'POST',
+			json: {
+				data: {
+					lockVersion: 1,
+					confirmStale: false,
+				},
+			},
+		});
+	});
+
+	test('updates an existing draft and publishes with the updated lockVersion when publish is true', async () => {
+		const remote = makePage();
+		const local = makePage({
+			body: [{ type: 'row', blocks: [{ type: 'text', text: 'Updated' }] }],
+		});
+
+		mocks.api
+			.mockResolvedValueOnce({
+				data: {
+					drafts: [
+						{ uuid: 'draft-1', name: 'CLI deploy', lockVersion: 2 },
+					],
+					openDraft: {
+						uuid: 'draft-1',
+						name: 'CLI deploy',
+						lockVersion: 2,
+						body: [{ type: 'row', blocks: [{ type: 'text', text: 'Old draft' }] }],
+					},
+				},
+			})
+			.mockResolvedValueOnce({
+				data: { uuid: 'draft-1', name: 'CLI deploy', lockVersion: 3 },
+			})
+			.mockResolvedValueOnce({
+				data: { uuid: 'page-1', status: 'PUBLISHED' },
+			});
+
+		const result = await deployVersionedPage({
+			pageData: local,
+			remotePage: remote,
+			publish: true,
+		});
+
+		expect(result).toEqual({
+			mode: 'versioned',
+			metadataUpdated: false,
+			draftAction: 'updated',
+			draftName: 'CLI deploy',
+			published: true,
+			warnings: [],
+		});
+		expect(mocks.api).toHaveBeenNthCalledWith(3, {
+			path: '/pages/page-1/drafts/draft-1/publish',
+			method: 'POST',
+			json: {
+				data: {
+					lockVersion: 3,
+					confirmStale: false,
+				},
+			},
+		});
+	});
+
+	test('publishes an existing matching open draft even when its body already matches the local file', async () => {
+		const matchingBody = [
+			{ type: 'row', blocks: [{ type: 'text', text: 'Already saved' }] },
+		];
+		const remote = makePage({
+			body: [{ type: 'row', blocks: [{ type: 'text', text: 'Old live' }] }],
+			hasDrafts: true,
+		});
+		const local = makePage({ body: matchingBody });
+
+		mocks.api
+			.mockResolvedValueOnce({
+				data: {
+					drafts: [
+						{ uuid: 'draft-1', name: 'Release', lockVersion: 6 },
+					],
+					openDraft: {
+						uuid: 'draft-1',
+						name: 'Release',
+						lockVersion: 6,
+						body: matchingBody,
+					},
+				},
+			})
+			.mockResolvedValueOnce({
+				data: { uuid: 'page-1', status: 'PUBLISHED' },
+			});
+
+		const result = await deployVersionedPage({
+			pageData: local,
+			remotePage: remote,
+			draftName: 'Release',
+			publish: true,
+		});
+
+		expect(result).toEqual({
+			mode: 'versioned',
+			metadataUpdated: false,
+			draftAction: 'skipped',
+			draftName: 'Release',
+			published: true,
+			warnings: [],
+		});
+		expect(mocks.api).toHaveBeenCalledTimes(2);
+		expect(mocks.api).toHaveBeenNthCalledWith(2, {
+			path: '/pages/page-1/drafts/draft-1/publish',
+			method: 'POST',
+			json: {
+				data: {
+					lockVersion: 6,
+					confirmStale: false,
+				},
+			},
+		});
+	});
+
+	test('publishes a draft on an off-site (DRAFT) page without emitting the offline note', async () => {
+		const remote = makePage({ status: 'DRAFT' });
+		const local = makePage({
+			status: 'PUBLISHED',
+			body: [{ type: 'row', blocks: [{ type: 'text', text: 'Launch' }] }],
+		});
+
+		mocks.api
+			.mockResolvedValueOnce({ data: { drafts: [], openDraft: null } })
+			.mockResolvedValueOnce({
+				data: { uuid: 'draft-1', name: 'CLI deploy', lockVersion: 1 },
+			})
+			.mockResolvedValueOnce({
+				data: { uuid: 'page-1', status: 'PUBLISHED' },
+			});
+
+		const result = await deployVersionedPage({
+			pageData: local,
+			remotePage: remote,
+			publish: true,
+		});
+
+		expect(result).toEqual({
+			mode: 'versioned',
+			metadataUpdated: false,
+			draftAction: 'created',
+			draftName: 'CLI deploy',
+			published: true,
+			warnings: [],
+		});
+		expect(mocks.api).toHaveBeenNthCalledWith(3, {
+			path: '/pages/page-1/drafts/draft-1/publish',
+			method: 'POST',
+			json: {
+				data: {
+					lockVersion: 1,
+					confirmStale: false,
+				},
+			},
+		});
+	});
+
+	test('publishes an off-site (DRAFT) page when local status is PUBLISHED even if body matches remote', async () => {
+		const body = [{ type: 'row', blocks: [{ type: 'text', text: 'Same' }] }];
+		const remote = makePage({ status: 'DRAFT', body, hasDrafts: false });
+		const local = makePage({ status: 'PUBLISHED', body });
+
+		mocks.api
+			.mockResolvedValueOnce({ data: { drafts: [], openDraft: null } })
+			.mockResolvedValueOnce({
+				data: { uuid: 'draft-1', name: 'CLI deploy', lockVersion: 1 },
+			})
+			.mockResolvedValueOnce({
+				data: { uuid: 'page-1', status: 'PUBLISHED' },
+			});
+
+		const result = await deployVersionedPage({
+			pageData: local,
+			remotePage: remote,
+			publish: true,
+		});
+
+		expect(result.published).toBe(true);
+		expect(result.warnings).toEqual([]);
+		expect(mocks.api).toHaveBeenNthCalledWith(3, {
+			path: '/pages/page-1/drafts/draft-1/publish',
+			method: 'POST',
+			json: {
+				data: {
+					lockVersion: 1,
+					confirmStale: false,
+				},
+			},
+		});
+	});
+
+	test('throws an actionable error on 409 stale_base when confirmStale is false', async () => {
+		const remote = makePage();
+		const local = makePage({
+			body: [{ type: 'row', blocks: [{ type: 'text', text: 'Edited' }] }],
+		});
+		const staleError = Object.assign(new Error('Stale base'), {
+			status: 409,
+			code: 'stale_base',
+		});
+
+		mocks.api
+			.mockResolvedValueOnce({ data: { drafts: [], openDraft: null } })
+			.mockResolvedValueOnce({
+				data: { uuid: 'draft-1', name: 'CLI deploy', lockVersion: 1 },
+			})
+			.mockRejectedValueOnce(staleError);
+
+		await expect(
+			deployVersionedPage({
+				pageData: local,
+				remotePage: remote,
+				publish: true,
+				confirmStale: false,
+			})
+		).rejects.toThrow(
+			/another version was published after this draft was created.*--publish --confirm-stale/i
+		);
+	});
+
+	test('sends confirmStale: true and publishes when confirmStale is true', async () => {
+		const remote = makePage();
+		const local = makePage({
+			body: [{ type: 'row', blocks: [{ type: 'text', text: 'Edited' }] }],
+		});
+
+		mocks.api
+			.mockResolvedValueOnce({
+				data: {
+					drafts: [
+						{ uuid: 'draft-1', name: 'CLI deploy', lockVersion: 2 },
+					],
+					openDraft: {
+						uuid: 'draft-1',
+						name: 'CLI deploy',
+						lockVersion: 2,
+						body: local.body,
+					},
+				},
+			})
+			.mockResolvedValueOnce({
+				data: { uuid: 'page-1', status: 'PUBLISHED' },
+			});
+
+		const result = await deployVersionedPage({
+			pageData: local,
+			remotePage: remote,
+			publish: true,
+			confirmStale: true,
+		});
+
+		expect(result.published).toBe(true);
+		expect(mocks.api).toHaveBeenNthCalledWith(2, {
+			path: '/pages/page-1/drafts/draft-1/publish',
+			method: 'POST',
+			json: {
+				data: {
+					lockVersion: 2,
+					confirmStale: true,
+				},
+			},
+		});
+	});
+});
+
+describe('publishPageDraft & isStaleBaseError', () => {
+	beforeEach(() => {
+		vi.clearAllMocks();
+	});
+
+	test('publishPageDraft sends lockVersion and confirmStale to POST /pages/:uuid/drafts/:draftUuid/publish', async () => {
+		mocks.api.mockResolvedValueOnce({ data: { uuid: 'page-1' } });
+
+		await publishPageDraft('page-1', 'draft-9', {
+			lockVersion: 4,
+			confirmStale: true,
+		});
+
+		expect(mocks.api).toHaveBeenCalledWith({
+			path: '/pages/page-1/drafts/draft-9/publish',
+			method: 'POST',
+			json: {
+				data: {
+					lockVersion: 4,
+					confirmStale: true,
+				},
+			},
+		});
+	});
+
+	test('isStaleBaseError identifies 409 stale_base errors', () => {
+		expect(isStaleBaseError({ status: 409, code: 'stale_base' })).toBe(
+			true
+		);
+		expect(
+			isStaleBaseError({
+				status: 409,
+				errors: [{ code: 'stale_base' }],
+			})
+		).toBe(true);
+		expect(isStaleBaseError({ status: 409, code: 'conflict' })).toBe(false);
+		expect(isStaleBaseError({ status: 400, code: 'stale_base' })).toBe(
+			false
+		);
 	});
 });
 

@@ -103,6 +103,14 @@ export async function cli() {
 			'--draft-name <name>',
 			'Name of the reusable draft to save page changes to when campaign versioning is enabled (default: "CLI deploy")'
 		)
+		.option(
+			'--publish',
+			'Publish page drafts immediately when campaign versioning is enabled'
+		)
+		.option(
+			'--confirm-stale',
+			'Publish drafts even if another version was published after the draft was created (requires --publish)'
+		)
 		.action(deploy);
 
 	program
