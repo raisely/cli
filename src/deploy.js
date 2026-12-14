@@ -636,7 +636,8 @@ export default async function deploy(options = {}) {
 						(result.draftAction === 'none' &&
 							!(result.warnings?.length > 0)))
 			).length;
-			const totalSkippedPages = skippedPages + versionedSkippedPages;
+			const totalSkippedPages =
+				skippedPages + versionedSkippedPages + classicSkippedPages;
 			const pageWarnings = versionedResults.flatMap(
 				(result) => result.warnings || []
 			);

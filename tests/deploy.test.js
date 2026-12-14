@@ -1228,4 +1228,101 @@ describe('deploy command', () => {
 			'Saved 1 page(s) to draft "CLI deploy" (1 skipped)'
 		);
 	});
+
+	test('includes classic-skipped pages in the versioned deploy summary skip count when another org falls back on draft-route 404', async () => {
+		mocks.fs.existsSync.mockImplementation(
+			(target) => target !== '/repo/components'
+		);
+		mocks.loadConfig.mockResolvedValue({
+			campaigns: ['campaign-a-uuid', 'campaign-b-uuid'],
+			cli: true,
+		});
+		mocks.getCampaign.mockImplementation(async ({ uuid }) => {
+			if (uuid === 'campaign-a-uuid') {
+				return {
+					data: {
+						uuid: 'campaign-a-uuid',
+						path: 'campaign-a',
+						organisationUuid: 'org-a',
+					},
+				};
+			}
+			return {
+				data: {
+					uuid: 'campaign-b-uuid',
+					path: 'campaign-b',
+					organisationUuid: 'org-b',
+				},
+			};
+		});
+		mocks.getOrganisationCampaignVersioning.mockResolvedValue(true);
+		mocks.glob.mockResolvedValue([
+			'campaigns/campaign-a/pages/home.json',
+			'campaigns/campaign-b/pages/about.json',
+		]);
+
+		const pageA = {
+			uuid: 'page-a',
+			campaignUuid: 'campaign-a-uuid',
+			path: '/',
+			title: 'Home',
+			status: 'PUBLISHED',
+			body: [{ type: 'row', blocks: [{ text: 'Updated' }] }],
+		};
+		const pageB = {
+			uuid: 'page-b',
+			campaignUuid: 'campaign-b-uuid',
+			path: '/about',
+			title: 'About',
+			status: 'PUBLISHED',
+			body: [{ type: 'row', blocks: [{ text: 'Unchanged' }] }],
+		};
+
+		mocks.fs.readFileSync.mockImplementation((target) => {
+			if (String(target).endsWith('home.json')) {
+				return JSON.stringify(pageA);
+			}
+			if (String(target).endsWith('about.json')) {
+				return JSON.stringify(pageB);
+			}
+			return '';
+		});
+		mocks.getCampaignPages.mockImplementation(async (campaignUuid) => {
+			if (campaignUuid === 'campaign-a-uuid') {
+				return [
+					{
+						...pageA,
+						body: [{ type: 'row', blocks: [{ text: 'Old' }] }],
+					},
+				];
+			}
+			return [{ ...pageB, hasDrafts: true }];
+		});
+		mocks.getPageDrafts.mockImplementation(async (pageUuid) => {
+			if (pageUuid === 'page-b') {
+				const err = new Error('not found');
+				err.status = 404;
+				throw err;
+			}
+			return { drafts: [], openDraft: null };
+		});
+		mocks.deployVersionedPage.mockResolvedValueOnce({
+			mode: 'versioned',
+			metadataUpdated: false,
+			draftAction: 'created',
+			draftName: 'CLI deploy',
+			warnings: [],
+		});
+
+		await deploy({});
+
+		expect(mocks.deployVersionedPage).toHaveBeenCalledTimes(1);
+		expect(mocks.uploadPage).not.toHaveBeenCalled();
+		const pageLoader = mocks.ora.mock.results.find(
+			(r) => r.value?.label === 'Uploading pages'
+		)?.value;
+		expect(pageLoader.succeed).toHaveBeenCalledWith(
+			'Saved 1 page(s) to draft "CLI deploy" (1 skipped)'
+		);
+	});
 });
