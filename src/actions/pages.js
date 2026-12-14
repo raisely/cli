@@ -141,16 +141,52 @@ function buildSuffixedDraftName(baseName, versionNumber) {
 	return `${trimmedBase}${suffix}`;
 }
 
+function getErrorCode(error) {
+	return (
+		error?.code ??
+		error?.errors?.[0]?.code ??
+		error?.body?.errors?.[0]?.code
+	);
+}
+
 function isNameTakenError(error) {
 	if (error?.status !== 409) return false;
-	const code = error?.code ?? error?.errors?.[0]?.code;
-	return code === 'name_taken';
+	return getErrorCode(error) === 'name_taken';
+}
+
+export function isDraftPublishedError(error) {
+	if (error?.status !== 409) return false;
+	return getErrorCode(error) === 'draft_published';
+}
+
+export function isDraftConflictError(error) {
+	if (error?.status !== 409) return false;
+	const code = getErrorCode(error);
+	return code === 'conflict' || !code;
 }
 
 export function isDraftRoutesUnavailableError(error) {
 	if (error?.status !== 404) return false;
-	const code = error?.code ?? error?.errors?.[0]?.code;
-	return code !== 'draft_deleted';
+	return getErrorCode(error) !== 'draft_deleted';
+}
+
+export function isBodyBlockedByVersioningError(error) {
+	if (error?.status !== 400) return false;
+	if (error?.field === 'body') return true;
+	if (
+		Array.isArray(error?.errors) &&
+		error.errors.some((err) => err?.field === 'body')
+	) {
+		return true;
+	}
+	if (error?.body?.field === 'body') return true;
+	if (
+		Array.isArray(error?.body?.errors) &&
+		error.body.errors.some((err) => err?.field === 'body')
+	) {
+		return true;
+	}
+	return false;
 }
 
 /**
@@ -281,6 +317,123 @@ export async function getPageEdition(pageUuid, editionUuid) {
 }
 
 /**
+ * Build a default session draft name such as "CLI session 2026-12-13".
+ * @param {Date} [date]
+ * @returns {string}
+ */
+export function formatSessionDraftName(date = new Date()) {
+	const isoDate = date.toISOString().slice(0, 10);
+	return `CLI session ${isoDate}`;
+}
+
+/**
+ * Create a new page draft via POST /v3/pages/:uuid/drafts, retrying with a
+ * suffixed name (or server-suggested name) on 409 name_taken.
+ * @param {string} pageUuid
+ * @param {{ body: any, title?: string, draftName?: string }} options
+ */
+export async function createPageDraft(
+	pageUuid,
+	{ body, title, draftName = DEFAULT_DRAFT_NAME }
+) {
+	const resolvedName =
+		typeof draftName === 'string' && draftName.trim()
+			? draftName.trim()
+			: DEFAULT_DRAFT_NAME;
+
+	const triedNames = new Set();
+	let candidateName = resolvedName;
+	let suffixVersion = 2;
+
+	for (let attempt = 0; attempt < MAX_DRAFT_NAME_ATTEMPTS; attempt++) {
+		triedNames.add(normalizeDraftName(candidateName));
+		try {
+			const postData = {
+				name: candidateName,
+				body,
+				...(title !== undefined ? { title } : {}),
+			};
+			const created = await api({
+				path: `/pages/${pageUuid}/drafts`,
+				method: 'POST',
+				json: { data: postData },
+			});
+			return {
+				action: 'created',
+				draftName: created?.data?.name || candidateName,
+				draftUuid: created?.data?.uuid,
+				lockVersion: created?.data?.lockVersion,
+			};
+		} catch (error) {
+			if (
+				!isNameTakenError(error) ||
+				attempt === MAX_DRAFT_NAME_ATTEMPTS - 1
+			) {
+				throw error;
+			}
+
+			const suggested =
+				error?.body?.suggestedName ||
+				error?.body?.more?.suggestedName ||
+				error?.body?.data?.suggestedName;
+			if (
+				typeof suggested === 'string' &&
+				suggested.trim() &&
+				!triedNames.has(normalizeDraftName(suggested))
+			) {
+				candidateName = suggested.trim();
+			} else {
+				while (
+					triedNames.has(
+						normalizeDraftName(
+							buildSuffixedDraftName(resolvedName, suffixVersion)
+						)
+					)
+				) {
+					suffixVersion += 1;
+				}
+				candidateName = buildSuffixedDraftName(
+					resolvedName,
+					suffixVersion
+				);
+				suffixVersion += 1;
+			}
+		}
+	}
+}
+
+/**
+ * Update an existing page draft via PATCH /v3/pages/:uuid/drafts/:draftUuid.
+ * @param {string} pageUuid
+ * @param {string} draftUuid
+ * @param {{ body: any, title?: string, lockVersion?: number }} options
+ */
+export async function updatePageDraft(
+	pageUuid,
+	draftUuid,
+	{ body, title, lockVersion }
+) {
+	const patchData = {
+		body,
+		...(title !== undefined ? { title } : {}),
+		lockVersion,
+	};
+
+	const updated = await api({
+		path: `/pages/${pageUuid}/drafts/${draftUuid}`,
+		method: 'PATCH',
+		json: { data: patchData },
+	});
+
+	return {
+		action: 'updated',
+		draftUuid: updated?.data?.uuid || draftUuid,
+		draftName: updated?.data?.name,
+		lockVersion: updated?.data?.lockVersion,
+	};
+}
+
+/**
  * Save local page body to a reusable draft (creating or updating in place).
  * Skips the PATCH when the existing draft already has an identical body.
  * Retries with a suffixed name on 409 name_taken when creating a draft.
@@ -372,16 +525,10 @@ export async function savePageDraft(
 			};
 		}
 
-		const patchData = {
+		await updatePageDraft(pageUuid, existingDraft.uuid, {
 			body,
-			...(title !== undefined ? { title } : {}),
+			title,
 			lockVersion,
-		};
-
-		await api({
-			path: `/pages/${pageUuid}/drafts/${existingDraft.uuid}`,
-			method: 'PATCH',
-			json: { data: patchData },
 		});
 
 		return {
@@ -399,64 +546,16 @@ export async function savePageDraft(
 		};
 	}
 
-	const triedNames = new Set();
-	let candidateName = resolvedName;
-	let suffixVersion = 2;
-
-	for (let attempt = 0; attempt < MAX_DRAFT_NAME_ATTEMPTS; attempt++) {
-		triedNames.add(normalizeDraftName(candidateName));
-		try {
-			const postData = {
-				name: candidateName,
-				body,
-				...(title !== undefined ? { title } : {}),
-			};
-			const created = await api({
-				path: `/pages/${pageUuid}/drafts`,
-				method: 'POST',
-				json: { data: postData },
-			});
-			return {
-				action: 'created',
-				draftName: created?.data?.name || candidateName,
-				draftUuid: created?.data?.uuid,
-			};
-		} catch (error) {
-			if (
-				!isNameTakenError(error) ||
-				attempt === MAX_DRAFT_NAME_ATTEMPTS - 1
-			) {
-				throw error;
-			}
-
-			const suggested =
-				error?.body?.suggestedName ||
-				error?.body?.more?.suggestedName ||
-				error?.body?.data?.suggestedName;
-			if (
-				typeof suggested === 'string' &&
-				suggested.trim() &&
-				!triedNames.has(normalizeDraftName(suggested))
-			) {
-				candidateName = suggested.trim();
-			} else {
-				while (
-					triedNames.has(
-						normalizeDraftName(
-							buildSuffixedDraftName(resolvedName, suffixVersion)
-						)
-					)
-				) {
-					suffixVersion += 1;
-				}
-				candidateName = buildSuffixedDraftName(
-					resolvedName,
-					suffixVersion
-				);
-				suffixVersion += 1;
-			}
-		}
-	}
+	const created = await createPageDraft(pageUuid, {
+		body,
+		title,
+		draftName: resolvedName,
+	});
+	return {
+		action: created.action,
+		draftName: created.draftName,
+		draftUuid: created.draftUuid,
+	};
 }
 
 /**
