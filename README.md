@@ -49,10 +49,15 @@ components/
 -   `raisely update --force` - same as above without the confirmation prompt (for CI/scripts)
 -   `raisely migrate` - migrate an existing repo from the legacy layout to the v2 layout
 -   `raisely create [name]` - create a new custom component, optionally add the component name to the command (otherwise you will be asked for one)
--   `raisely start` - starts watching for and uploading validated changes to styles and components
--   `raisely deploy` - deploy your local code to Raisely (styles, components, and pages)
+-   `raisely start` - starts watching for and uploading validated changes to styles, components, and pages (with campaign versioning ON, page edits save to a per-session draft; with it OFF, page edits overwrite live immediately)
+-   `raisely deploy` - deploy your local code to Raisely (styles, components, and pages); skips unchanged pages by default. With campaign versioning ON, page changes save to a reusable draft unless `--publish` is passed; with it OFF, changed pages overwrite live immediately
+-   `raisely deploy --force` (`-f`) - deploy without asking for confirmation (for CI/scripts)
+-   `raisely deploy --publish` - publish page drafts immediately when campaign versioning is ON
+-   `raisely deploy --publish --confirm-stale` - publish drafts even if another version was published after the draft was created (resolves `409 stale_base` conflicts; requires `--publish`)
+-   `raisely deploy --draft-name <name>` - set the reusable draft name when campaign versioning is ON (default: `"CLI deploy"`)
+-   `raisely deploy --all-pages` - upload every local page even when unchanged
 -   `raisely deploy --no-validate` - deploy without running pre-flight validation first
--   `raisely local` - work locally on a Raisely campaign without syncing changes up (includes local page JSON overrides from `campaigns/<campaign-path>/pages/` when present)
+-   `raisely local` - work locally on a Raisely campaign without syncing changes up (previews local page JSON overrides from `campaigns/<campaign-path>/pages/` regardless of campaign versioning state; remote web drafts are not proxied)
 -   `raisely local --uuid <uuid>` - open a specific campaign by UUID, skipping the picker
 -   `raisely local --port <port>` - run the local development server on a custom port instead of `8015`
 -   `raisely media list` - list all media assets for a campaign or organisation; falls back to the first campaign in `.raisely.json` when no flag is passed
@@ -65,6 +70,31 @@ components/
 -   `raisely media upload <file-or-url> --organisation <uuid>` - upload to an organisation
 -   `raisely media upload <file-or-url> --force` - skip the confirmation prompt (required for non-interactive/agent use)
 -   `raisely media upload <file-or-url> --json` - skip the confirmation prompt and output the result as JSON
+
+### Campaign versioning
+
+How `raisely deploy` and `raisely start` handle pages depends on your organisation's campaign versioning setting.
+
+#### Campaign versioning ON
+
+-   **`raisely deploy`** saves changed page bodies to a reusable draft (default `"CLI deploy"`, override with `--draft-name <name>`) and updates changed page metadata directly. Live pages are not updated unless you pass `--publish`.
+-   **`raisely deploy --publish`** publishes each created, updated, or matching open draft immediately. If another version was published after the draft was created, the API returns a `409 stale_base` conflict and the CLI exits with code `1`. Re-run with `raisely deploy --publish --confirm-stale` to publish anyway.
+-   **Page `status` changes:** Local `status` changes to `"DRAFT"` are not applied via the CLI. Unpublishing a live page is not supported from the CLI when campaign versioning is ON; unpublish it in the Raisely editor instead. If a page has local status `"PUBLISHED"` while remote is `"DRAFT"`, edits save to a draft and the page stays offline until published in the Raisely editor or with `--publish`.
+-   **`raisely start`** detects campaign versioning on startup and saves watched page edits to a per-session draft (for example `"CLI session 2026-12-13"`) without publishing live. If the session draft is published or deleted externally, the next save creates a new draft; if another editor modifies the same draft (`409` conflict), the CLI skips that save to avoid overwriting their edits.
+
+#### Campaign versioning OFF (classic mode)
+
+-   **`raisely deploy`** overwrites changed pages live immediately with no version history. Unchanged pages are skipped unless you pass `--all-pages`. Passing `--draft-name` or `--publish` prints a notice and is not needed.
+-   **`raisely start`** overwrites the live page immediately on each edit with no version history.
+
+#### Exit codes (`raisely deploy`)
+
+-   Exits `0` only when validation, styles, components, and all page uploads/publishes succeed.
+-   Exits `1` if validation fails, styles fail, or any component or page fails to upload or publish (including `409 stale_base` conflicts or passing `--confirm-stale` without `--publish`).
+
+#### Local preview (`raisely local`)
+
+`raisely local` proxies your live campaign and injects local styles, components, and page JSON overrides from `campaigns/<campaign-path>/pages/` regardless of whether campaign versioning is ON or OFF. Remote web drafts are not proxied.
 
 ### Custom public host (`raisely local`)
 
@@ -96,7 +126,7 @@ Tokens are stored in the OS keychain under service `@raisely/cli`, with account 
 
 ## CI/CD Usage
 
-Raisely CLI supports usage in a CI/CD environment for auto-deployment of styles and components. In this scenario you would use the CLI to deploy local code, and overwrite what is on a Raisely campaign or account.
+Raisely CLI supports usage in a CI/CD environment for auto-deployment of styles, components, and pages.
 
 Raisely CLI supports the following environment variables:
 
@@ -108,7 +138,7 @@ Raisely CLI supports the following environment variables:
 
 _Note: All components are always synced, when they're present in the directory your syncing_
 
-With these environment variables set, run: `raisely deploy`. This will sync your local directory to the remote Raisely account, overwriting the styles, components, and pages on the destination campaign.
+With these environment variables set, run `raisely deploy --force` (or `raisely deploy --force --publish` when campaign versioning is ON and you want page drafts published live). With campaign versioning ON, page changes save to a reusable draft unless `--publish` is passed; with campaign versioning OFF, changed pages overwrite live immediately with no version history. The command exits with code `1` if validation, styles, components, or any page fails.
 
 ## Developing
 

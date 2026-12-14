@@ -620,7 +620,7 @@ describe('deploy command', () => {
 		expect(mocks.log).toHaveBeenCalledWith('API timeout', 'red');
 	});
 
-	test('interactive classic mode confirmation warns that page edits go live immediately without history', async () => {
+	test('interactive confirmation explains both campaign versioning modes before deploying', async () => {
 		mocks.loadConfig.mockResolvedValue({
 			campaigns: ['campaign-uuid'],
 			cli: false,
@@ -632,9 +632,10 @@ describe('deploy command', () => {
 		expect(mocks.inquirerPrompt).toHaveBeenCalledTimes(1);
 		const [questions] = mocks.inquirerPrompt.mock.calls[0];
 		expect(questions[0].type).toBe('confirm');
-		expect(questions[0].message).toMatch(/go live immediately/i);
-		expect(questions[0].message).toMatch(/overwrite/i);
-		expect(questions[0].message).toMatch(/without.*history/i);
+		expect(questions[0].message).toMatch(/campaign versioning on/i);
+		expect(questions[0].message).toMatch(/save to a draft.*--publish/i);
+		expect(questions[0].message).toMatch(/overwrite live immediately/i);
+		expect(questions[0].message).toMatch(/no version history/i);
 		expect(mocks.uploadStyles).not.toHaveBeenCalled();
 		expect(mocks.uploadPage).not.toHaveBeenCalled();
 		expect(mocks.log).toHaveBeenCalledWith('Deploy aborted', 'red');

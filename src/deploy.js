@@ -212,7 +212,7 @@ export default async function deploy(options = {}) {
 		br();
 	}
 	log(
-		`You will overwrite the styles, components, and pages in your campaign.`,
+		`You are about to upload styles, components, and pages to your campaign.`,
 		'white'
 	);
 	br();
@@ -223,7 +223,7 @@ export default async function deploy(options = {}) {
 				type: 'confirm',
 				name: 'confirm',
 				message:
-					'Page edits go live immediately and overwrite the current live version without keeping version history. Are you sure you want to continue?',
+					'With campaign versioning on, page edits save to a draft unless --publish is passed; with it off, they overwrite live immediately with no version history. Are you sure you want to continue?',
 			},
 		]);
 
