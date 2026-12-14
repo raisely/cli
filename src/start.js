@@ -52,6 +52,7 @@ export function createStartSessionState({
 		draftName,
 		draftsByPage: new Map(),
 		remotePagesByCampaign: new Map(),
+		remotePagesLoadingByCampaign: new Map(),
 		pendingByPage: new Map(),
 	};
 }
@@ -120,16 +121,47 @@ async function getRemotePageSnapshot(
 	sessionState,
 	getCampaignPagesFn
 ) {
-	let byUuid = sessionState.remotePagesByCampaign.get(pageData.campaignUuid);
+	const campaignUuid = pageData.campaignUuid;
+	let byUuid = sessionState.remotePagesByCampaign.get(campaignUuid);
 	if (!byUuid) {
-		const remotePages = await getCampaignPagesFn(pageData.campaignUuid);
-		byUuid = new Map();
-		for (const remotePage of remotePages) {
-			if (remotePage?.uuid) {
-				byUuid.set(remotePage.uuid, remotePage);
-			}
+		if (!sessionState.remotePagesLoadingByCampaign) {
+			sessionState.remotePagesLoadingByCampaign = new Map();
 		}
-		sessionState.remotePagesByCampaign.set(pageData.campaignUuid, byUuid);
+		let inFlight =
+			sessionState.remotePagesLoadingByCampaign.get(campaignUuid);
+		if (!inFlight) {
+			inFlight = Promise.resolve()
+				.then(() => getCampaignPagesFn(campaignUuid))
+				.then((remotePages) => {
+					const loadedByUuid = new Map();
+					for (const remotePage of remotePages) {
+						if (remotePage?.uuid) {
+							loadedByUuid.set(remotePage.uuid, remotePage);
+						}
+					}
+					sessionState.remotePagesByCampaign.set(
+						campaignUuid,
+						loadedByUuid
+					);
+					return loadedByUuid;
+				})
+				.finally(() => {
+					if (
+						sessionState.remotePagesLoadingByCampaign.get(
+							campaignUuid
+						) === inFlight
+					) {
+						sessionState.remotePagesLoadingByCampaign.delete(
+							campaignUuid
+						);
+					}
+				});
+			sessionState.remotePagesLoadingByCampaign.set(
+				campaignUuid,
+				inFlight
+			);
+		}
+		byUuid = await inFlight;
 	}
 	return byUuid.get(pageData.uuid);
 }

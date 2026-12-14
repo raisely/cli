@@ -967,6 +967,187 @@ describe('start campaign versioning mode', () => {
 		assert.equal(sessionState.draftsByPage.get('page-1').lockVersion, 3);
 	});
 
+	test('deduplicates concurrent remote snapshot loads across pages so metadata updates are not clobbered', async () => {
+		const remotePage1 = makePage({
+			uuid: 'page-1',
+			title: 'Original Home',
+			path: '/',
+		});
+		const remotePage2 = makePage({
+			uuid: 'page-2',
+			title: 'Original About',
+			path: '/about',
+		});
+		const sessionState = createStartSessionState({
+			draftName: 'CLI session 2026-12-13',
+		});
+		const { oraFn } = createOraHarness();
+		let getCampaignPagesCalls = 0;
+		const metadataCalls = [];
+
+		const getCampaignPagesFn = async () => {
+			getCampaignPagesCalls += 1;
+			await new Promise((resolve) => setTimeout(resolve, 15));
+			return [remotePage1, remotePage2];
+		};
+
+		const uploadPageMetadataFn = async (pageUuid, payload) => {
+			metadataCalls.push({ pageUuid, payload });
+			return { data: { uuid: pageUuid, ...payload } };
+		};
+
+		const createPageDraftFn = async (pageUuid, payload) => ({
+			action: 'created',
+			draftUuid: `draft-${pageUuid}`,
+			draftName: payload.draftName,
+			lockVersion: 1,
+		});
+
+		const updatePageDraftFn = async (_pageUuid, draftUuid, payload) => ({
+			action: 'updated',
+			draftUuid,
+			draftName: 'CLI session 2026-12-13',
+			lockVersion: payload.lockVersion + 1,
+		});
+
+		const savePage = (filename, pageData) =>
+			handleCampaignChange(filename, {
+				campaignsDir: '/repo/campaigns',
+				config: { campaigns: ['campaign-1'] },
+				versioningEnabled: true,
+				sessionState,
+				fsModule: {
+					readFileSync() {
+						return JSON.stringify(pageData);
+					},
+				},
+				getCampaignPagesFn,
+				uploadPageMetadataFn,
+				createPageDraftFn,
+				updatePageDraftFn,
+				oraFn,
+				logFn: () => {},
+			});
+
+		await Promise.all([
+			savePage(
+				'/repo/campaigns/acme/pages/home.json',
+				makePage({
+					uuid: 'page-1',
+					title: 'Updated Home',
+					path: '/',
+				})
+			),
+			savePage(
+				'/repo/campaigns/acme/pages/about.json',
+				makePage({
+					uuid: 'page-2',
+					title: 'Updated About',
+					path: '/about',
+				})
+			),
+		]);
+
+		assert.equal(getCampaignPagesCalls, 1);
+		assert.equal(metadataCalls.length, 2);
+		assert.equal(
+			sessionState.remotePagesByCampaign.get('campaign-1').get('page-1')
+				.title,
+			'Updated Home'
+		);
+		assert.equal(
+			sessionState.remotePagesByCampaign.get('campaign-1').get('page-2')
+				.title,
+			'Updated About'
+		);
+
+		// Saving page-1 again with the same updated title should not resend metadata
+		await savePage(
+			'/repo/campaigns/acme/pages/home.json',
+			makePage({
+				uuid: 'page-1',
+				title: 'Updated Home',
+				path: '/',
+			})
+		);
+		assert.equal(metadataCalls.length, 2);
+
+		// Reverting page-1 back to its original remote title must send the metadata PATCH
+		await savePage(
+			'/repo/campaigns/acme/pages/home.json',
+			makePage({
+				uuid: 'page-1',
+				title: 'Original Home',
+				path: '/',
+			})
+		);
+		assert.equal(metadataCalls.length, 3);
+		assert.deepEqual(metadataCalls[2], {
+			pageUuid: 'page-1',
+			payload: { title: 'Original Home' },
+		});
+	});
+
+	test('retries remote snapshot load after a failed initial campaign pages fetch', async () => {
+		const remotePage = makePage({ uuid: 'page-1', title: 'Home' });
+		const sessionState = createStartSessionState({
+			draftName: 'CLI session 2026-12-13',
+		});
+		const { oraFn } = createOraHarness();
+		let fetchAttempts = 0;
+		const capturedErrors = [];
+
+		const invoke = () =>
+			handleCampaignChange('/repo/campaigns/acme/pages/home.json', {
+				campaignsDir: '/repo/campaigns',
+				config: { campaigns: ['campaign-1'] },
+				versioningEnabled: true,
+				sessionState,
+				fsModule: {
+					readFileSync() {
+						return JSON.stringify(remotePage);
+					},
+				},
+				getCampaignPagesFn: async () => {
+					fetchAttempts += 1;
+					if (fetchAttempts === 1) {
+						throw new Error('Temporary network error');
+					}
+					return [remotePage];
+				},
+				createPageDraftFn: async (_pageUuid, payload) => ({
+					action: 'created',
+					draftUuid: 'draft-1',
+					draftName: payload.draftName,
+					lockVersion: 1,
+				}),
+				errorFn: (err, loader) => {
+					capturedErrors.push(err);
+					loader.fail(err.message);
+				},
+				oraFn,
+				logFn: () => {},
+			});
+
+		await invoke();
+		assert.equal(capturedErrors.length, 1);
+		assert.equal(
+			sessionState.remotePagesByCampaign.has('campaign-1'),
+			false
+		);
+		assert.equal(
+			sessionState.remotePagesLoadingByCampaign.has('campaign-1'),
+			false
+		);
+
+		await invoke();
+		assert.equal(fetchAttempts, 2);
+		assert.equal(
+			sessionState.draftsByPage.get('page-1').draftUuid,
+			'draft-1'
+		);
+	});
+
 	test('registerStartWatchers threads versioningEnabled and sessionState across saves', async () => {
 		const callbacks = new Map();
 		const watchFn = (target, _options, callback) => {
