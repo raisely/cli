@@ -475,12 +475,14 @@ export default async function deploy(options = {}) {
 		const preloadedDraftsByPage = new Map();
 		const versionedOrgSamplePage = new Map();
 		for (const entry of pagesToDeploy) {
-			const { orgUuid, pageData, remotePage } = entry;
+			const { orgUuid, remotePage } = entry;
 			if (!orgUuid || versioningByOrg.get(orgUuid) !== true) {
 				continue;
 			}
-			const existing = versionedOrgSamplePage.get(orgUuid);
-			if (!existing || (!existing.remotePage && remotePage)) {
+			if (!remotePage) {
+				continue;
+			}
+			if (!versionedOrgSamplePage.has(orgUuid)) {
 				versionedOrgSamplePage.set(orgUuid, entry);
 			}
 		}

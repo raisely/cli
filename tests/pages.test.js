@@ -832,4 +832,76 @@ describe('deployVersionedPage', () => {
 		});
 		expect(mocks.api).toHaveBeenCalledTimes(1);
 	});
+
+	test('reuses the highest suffixed open draft (e.g. CLI deploy v2) when no exact match exists', async () => {
+		const newBody = [
+			{ type: 'row', blocks: [{ type: 'heading', text: 'v4' }] },
+		];
+		mocks.api
+			.mockResolvedValueOnce({
+				data: {
+					drafts: [
+						{ uuid: 'draft-other', name: 'CLI deploy notes', lockVersion: 1 },
+						{ uuid: 'draft-v2', name: 'CLI deploy v2', lockVersion: 1 },
+						{ uuid: 'draft-v3', name: 'CLI deploy v3', lockVersion: 2 },
+					],
+					openDraft: {
+						uuid: 'draft-v3',
+						name: 'CLI deploy v3',
+						lockVersion: 2,
+						body: [{ type: 'row', blocks: [{ type: 'heading', text: 'v3' }] }],
+					},
+				},
+			})
+			.mockResolvedValueOnce({
+				data: { uuid: 'draft-v3', name: 'CLI deploy v3', lockVersion: 3 },
+			});
+
+		const result = await savePageDraft('page-1', {
+			body: newBody,
+			title: 'Home',
+			draftName: 'CLI deploy',
+		});
+
+		expect(result).toEqual({
+			action: 'updated',
+			draftName: 'CLI deploy v3',
+			draftUuid: 'draft-v3',
+		});
+		expect(mocks.api).toHaveBeenNthCalledWith(2, {
+			path: '/pages/page-1/drafts/draft-v3',
+			method: 'PATCH',
+			json: {
+				data: {
+					body: newBody,
+					title: 'Home',
+					lockVersion: 2,
+				},
+			},
+		});
+	});
+
+	test('does not fall back to classic uploadPage on 404 when remotePage is missing (nonexistent page UUID)', async () => {
+		const local = makePage({ uuid: 'missing-page-uuid' });
+
+		mocks.api.mockRejectedValueOnce(
+			Object.assign(new Error('Page not found'), {
+				status: 404,
+				code: 'not_found',
+			})
+		);
+
+		await expect(
+			deployVersionedPage({
+				pageData: local,
+				remotePage: undefined,
+			})
+		).rejects.toMatchObject({ status: 404, message: 'Page not found' });
+
+		expect(mocks.api).toHaveBeenCalledTimes(1);
+		expect(mocks.api).toHaveBeenCalledWith({
+			path: '/pages/missing-page-uuid/drafts',
+			method: 'GET',
+		});
+	});
 });

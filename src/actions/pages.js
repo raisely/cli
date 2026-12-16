@@ -287,6 +287,38 @@ export async function getPageEdition(pageUuid, editionUuid) {
  * @param {string} pageUuid
  * @param {{ body: any, title?: string, draftName?: string }} options
  */
+function findMatchingDraft(drafts, resolvedName) {
+	const targetKey = normalizeDraftName(resolvedName);
+	const exactMatch = drafts.find(
+		(draft) => normalizeDraftName(draft?.name) === targetKey
+	);
+	if (exactMatch) {
+		return exactMatch;
+	}
+
+	let bestSuffixed = null;
+	let bestVersion = 1;
+	for (const draft of drafts) {
+		const normalized = normalizeDraftName(draft?.name);
+		const match = normalized.match(/\sv(\d+)$/);
+		if (!match) continue;
+		const versionNumber = Number.parseInt(match[1], 10);
+		if (!Number.isInteger(versionNumber) || versionNumber < 2) continue;
+		if (
+			normalized ===
+				normalizeDraftName(
+					buildSuffixedDraftName(resolvedName, versionNumber)
+				) &&
+			versionNumber > bestVersion
+		) {
+			bestVersion = versionNumber;
+			bestSuffixed = draft;
+		}
+	}
+
+	return bestSuffixed;
+}
+
 export async function savePageDraft(
 	pageUuid,
 	{
@@ -304,10 +336,7 @@ export async function savePageDraft(
 
 	const { drafts, openDraft } =
 		preloadedDrafts ?? (await getPageDrafts(pageUuid));
-	const targetKey = normalizeDraftName(resolvedName);
-	const existingDraft = drafts.find(
-		(draft) => normalizeDraftName(draft?.name) === targetKey
-	);
+	const existingDraft = findMatchingDraft(drafts, resolvedName);
 
 	if (existingDraft) {
 		let existingBody = existingDraft.body;
@@ -484,7 +513,7 @@ export async function deployVersionedPage({
 		try {
 			draftsResult = await getPageDrafts(pageData.uuid);
 		} catch (error) {
-			if (isDraftRoutesUnavailableError(error)) {
+			if (isDraftRoutesUnavailableError(error) && remotePage) {
 				if (hasPageChanged(remotePage, pageData)) {
 					await uploadPage(pageData);
 				}

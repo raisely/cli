@@ -1325,4 +1325,38 @@ describe('deploy command', () => {
 			'Saved 1 page(s) to draft "CLI deploy" (1 skipped)'
 		);
 	});
+
+	test('does not probe draft routes on a missing remote page or fall back to classic mode', async () => {
+		mocks.getCampaign.mockResolvedValue({
+			data: {
+				uuid: 'campaign-uuid',
+				path: 'my-campaign',
+				organisationUuid: 'org-1',
+			},
+		});
+		mocks.getOrganisationCampaignVersioning.mockResolvedValue(true);
+		mocks.glob.mockResolvedValue([
+			'campaigns/my-campaign/pages/missing.json',
+		]);
+		const missingPage = {
+			uuid: 'missing-page-uuid',
+			campaignUuid: 'campaign-uuid',
+			path: '/missing',
+			title: 'Missing',
+			status: 'PUBLISHED',
+			body: [{ type: 'row', blocks: [] }],
+		};
+		mocks.fs.readFileSync.mockReturnValue(JSON.stringify(missingPage));
+		mocks.getCampaignPages.mockResolvedValue([]);
+		mocks.deployVersionedPage.mockRejectedValueOnce(
+			Object.assign(new Error('Page not found'), { status: 404 })
+		);
+
+		await deploy({});
+
+		expect(mocks.getPageDrafts).not.toHaveBeenCalled();
+		expect(mocks.deployVersionedPage).toHaveBeenCalledTimes(1);
+		expect(mocks.uploadPage).not.toHaveBeenCalled();
+		expect(process.exitCode).toBe(1);
+	});
 });
