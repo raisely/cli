@@ -16,9 +16,14 @@ import {
 } from './actions/layout.js';
 import { updateComponentFile } from './actions/components.js';
 import {
+	DEFAULT_DRAFT_NAME,
 	uploadPage,
+	deployVersionedPage,
 	getCampaignPages,
+	getOrganisationCampaignVersioning,
+	getPageDrafts,
 	hasPageChanged,
+	isDraftRoutesUnavailableError,
 } from './actions/pages.js';
 import { loadConfig } from './config.js';
 import { getToken } from './actions/auth.js';
@@ -41,6 +46,17 @@ function formatDeployFailureSummary(componentFailureCount, pageFailureCount) {
 		);
 	}
 	return `Deploy failed: ${parts.join(' and ')} failed to upload.`;
+}
+
+function formatDraftNamesLabel(draftNames, fallbackName) {
+	const unique = [...new Set(draftNames.filter(Boolean))];
+	if (unique.length === 0) {
+		return `draft "${fallbackName}"`;
+	}
+	if (unique.length === 1) {
+		return `draft "${unique[0]}"`;
+	}
+	return `drafts ${unique.map((name) => `"${name}"`).join(', ')}`;
 }
 
 function normalizeValidationResult(result, fallbackError) {
@@ -220,10 +236,14 @@ export default async function deploy(options = {}) {
 	}
 
 	// upload campaign stylesheets
+	const campaignsByUuid = new Map();
 	for (const campaignUuid of config.campaigns) {
 		const loader = ora(`Uploading styles for ${campaignUuid}`).start();
 
 		const campaign = await getCampaign({ uuid: campaignUuid });
+		if (campaign?.data) {
+			campaignsByUuid.set(campaignUuid, campaign.data);
+		}
 
 		try {
 			await uploadStyles(campaign.data.path);
@@ -318,18 +338,87 @@ export default async function deploy(options = {}) {
 		localPages.push(pageData);
 	}
 
+	const requestedDraftName =
+		typeof options.draftName === 'string' && options.draftName.trim()
+			? options.draftName.trim()
+			: null;
+	const effectiveDraftName = requestedDraftName || DEFAULT_DRAFT_NAME;
+
+	const versioningByOrg = new Map();
+	if (localPages.length > 0 || requestedDraftName) {
+		const relevantCampaignUuids =
+			localPages.length > 0
+				? [...new Set(localPages.map((page) => page.campaignUuid))]
+				: config.campaigns;
+		const orgUuids = [
+			...new Set(
+				relevantCampaignUuids
+					.map(
+						(campaignUuid) =>
+							campaignsByUuid.get(campaignUuid)
+								?.organisationUuid || config.organisationUuid
+					)
+					.filter(Boolean)
+			),
+		];
+
+		if (orgUuids.length > 0) {
+			try {
+				await Promise.all(
+					orgUuids.map(async (orgUuid) => {
+						const enabled =
+							await getOrganisationCampaignVersioning(orgUuid);
+						versioningByOrg.set(orgUuid, enabled);
+					})
+				);
+			} catch (e) {
+				br();
+				log(
+					toErrorMessage(
+						e,
+						'Could not check organisation campaign versioning setting.'
+					),
+					'red'
+				);
+				process.exitCode = 1;
+				return;
+			}
+		}
+	}
+
+	const hasAnyVersioningOrg = [...versioningByOrg.values()].some(Boolean);
+	if (requestedDraftName && !hasAnyVersioningOrg) {
+		log(
+			`Notice: --draft-name "${requestedDraftName}" is ignored because campaign versioning is off and page saves go live directly.`,
+			'yellow'
+		);
+	}
+
 	let pageRejected = [];
 	if (localPages.length > 0) {
 		const pageLoader = ora(`Uploading pages`).start();
 		const remotePagesByCampaign = new Map();
 
-		if (!options.allPages) {
-			const campaignUuids = [
-				...new Set(localPages.map((page) => page.campaignUuid)),
-			];
+		const campaignUuidsToFetch = [
+			...new Set(
+				localPages
+					.filter((page) => {
+						if (!options.allPages) return true;
+						const orgUuid =
+							campaignsByUuid.get(page.campaignUuid)
+								?.organisationUuid || config.organisationUuid;
+						return Boolean(
+							orgUuid && versioningByOrg.get(orgUuid) === true
+						);
+					})
+					.map((page) => page.campaignUuid)
+			),
+		];
+
+		if (campaignUuidsToFetch.length > 0) {
 			try {
 				await Promise.all(
-					campaignUuids.map(async (campaignUuid) => {
+					campaignUuidsToFetch.map(async (campaignUuid) => {
 						const remotePages =
 							await getCampaignPages(campaignUuid);
 						const byUuid = new Map();
@@ -356,19 +445,133 @@ export default async function deploy(options = {}) {
 			}
 		}
 
-		const pageTasks = [];
+		const pagesToDeploy = [];
 		let skippedPages = 0;
 		for (const pageData of localPages) {
-			if (!options.allPages) {
-				const remotePage = remotePagesByCampaign
-					.get(pageData.campaignUuid)
-					?.get(pageData.uuid);
-				if (!hasPageChanged(remotePage, pageData)) {
-					skippedPages += 1;
-					continue;
-				}
+			const remotePage = remotePagesByCampaign
+				.get(pageData.campaignUuid)
+				?.get(pageData.uuid);
+			const orgUuid =
+				campaignsByUuid.get(pageData.campaignUuid)?.organisationUuid ||
+				config.organisationUuid;
+			const changedVsLive = hasPageChanged(remotePage, pageData);
+			const mayHaveStaleDraft =
+				Boolean(orgUuid && versioningByOrg.get(orgUuid) === true) &&
+				pageData.body !== undefined &&
+				remotePage?.hasDrafts === true;
+			if (!options.allPages && !changedVsLive && !mayHaveStaleDraft) {
+				skippedPages += 1;
+				continue;
 			}
-			pageTasks.push(limit(() => uploadPage(pageData)));
+
+			pagesToDeploy.push({
+				pageData,
+				remotePage,
+				orgUuid,
+				changedVsLive,
+			});
+		}
+
+		const preloadedDraftsByPage = new Map();
+		const versionedOrgSamplePage = new Map();
+		for (const entry of pagesToDeploy) {
+			const { orgUuid, remotePage } = entry;
+			if (!orgUuid || versioningByOrg.get(orgUuid) !== true) {
+				continue;
+			}
+			if (!remotePage) {
+				continue;
+			}
+			if (!versionedOrgSamplePage.has(orgUuid)) {
+				versionedOrgSamplePage.set(orgUuid, entry);
+			}
+		}
+
+		if (versionedOrgSamplePage.size > 0) {
+			try {
+				await Promise.all(
+					[...versionedOrgSamplePage.entries()].map(
+						async ([orgUuid, { pageData }]) => {
+							try {
+								const draftsResult = await getPageDrafts(
+									pageData.uuid
+								);
+								preloadedDraftsByPage.set(
+									pageData.uuid,
+									draftsResult
+								);
+							} catch (error) {
+								if (isDraftRoutesUnavailableError(error)) {
+									versioningByOrg.set(orgUuid, false);
+									return;
+								}
+								throw error;
+							}
+						}
+					)
+				);
+			} catch (e) {
+				pageLoader.fail('Failed to check page draft availability');
+				br();
+				log(
+					toErrorMessage(
+						e,
+						'Could not check page draft endpoints.'
+					),
+					'red'
+				);
+				process.exitCode = 1;
+				return;
+			}
+		}
+
+		const pageTasks = [];
+		for (const {
+			pageData,
+			remotePage,
+			orgUuid,
+			changedVsLive,
+		} of pagesToDeploy) {
+			pageTasks.push(
+				limit(async () => {
+					if (orgUuid && versioningByOrg.get(orgUuid) === true) {
+						const result = await deployVersionedPage({
+							pageData,
+							remotePage,
+							draftName: effectiveDraftName,
+							...(preloadedDraftsByPage.has(pageData.uuid)
+								? {
+										preloadedDrafts:
+											preloadedDraftsByPage.get(
+												pageData.uuid
+											),
+									}
+								: {}),
+						});
+						if (result.mode === 'classic-fallback') {
+							versioningByOrg.set(orgUuid, false);
+						}
+						return result;
+					}
+					if (!options.allPages && !changedVsLive) {
+						return {
+							mode: 'classic-skipped',
+							metadataUpdated: false,
+							draftAction: 'none',
+							draftName: null,
+							warnings: [],
+						};
+					}
+					await uploadPage(pageData);
+					return {
+						mode: 'classic',
+						metadataUpdated: false,
+						draftAction: 'none',
+						draftName: null,
+						warnings: [],
+					};
+				})
+			);
 		}
 
 		const pageResults = await Promise.allSettled(pageTasks);
@@ -376,27 +579,131 @@ export default async function deploy(options = {}) {
 		pageRejected = pageResults
 			.filter((result) => result.status === 'rejected')
 			.map((result) => result.reason);
-		const uploadedPages = pageResults.length - pageRejected.length;
+		const fulfilledResults = pageResults
+			.filter((result) => result.status === 'fulfilled')
+			.map((result) => result.value);
+
+		const versionedResults = fulfilledResults.filter(
+			(result) => result?.mode === 'versioned'
+		);
+		const classicResults = fulfilledResults.filter(
+			(result) =>
+				result?.mode === 'classic' ||
+				result?.mode === 'classic-fallback'
+		);
+		const classicSkippedPages = fulfilledResults.filter(
+			(result) => result?.mode === 'classic-skipped'
+		).length;
+		const usedVersioning =
+			versionedResults.length > 0 ||
+			(pageResults.length === 0 && hasAnyVersioningOrg);
+		const fellBackToClassicOnly =
+			hasAnyVersioningOrg &&
+			versionedResults.length === 0 &&
+			classicResults.length > 0;
 
 		if (pageRejected.length > 0) {
 			pageLoader.warn(
 				'The following errors occured while uploading pages:'
 			);
 			pageRejected.forEach((err) => {
-				log(err, 'red');
+				log(toErrorMessage(err, String(err)), 'red');
 			});
-		} else if (skippedPages > 0 && uploadedPages === 0) {
-			pageLoader.succeed(
-				`Pages up to date (0 uploaded, ${skippedPages} unchanged skipped)`
+		} else if (usedVersioning) {
+			const draftSavedResults = versionedResults.filter(
+				(result) =>
+					result.draftAction === 'created' ||
+					result.draftAction === 'updated'
 			);
-		} else if (skippedPages > 0) {
-			pageLoader.succeed(
-				`Uploaded ${uploadedPages} page(s) (${skippedPages} unchanged skipped)`
+			const draftSavedPages = draftSavedResults.length;
+			const savedDraftNames = draftSavedResults.map(
+				(result) => result.draftName
+			);
+			const metadataOnlyPages = versionedResults.filter(
+				(result) =>
+					result.metadataUpdated &&
+					result.draftAction !== 'created' &&
+					result.draftAction !== 'updated'
+			).length;
+			const statusOnlyPages = versionedResults.filter(
+				(result) =>
+					!result.metadataUpdated &&
+					result.draftAction === 'none' &&
+					(result.warnings?.length || 0) > 0
+			).length;
+			const versionedSkippedPages = versionedResults.filter(
+				(result) =>
+					!result.metadataUpdated &&
+					(result.draftAction === 'skipped' ||
+						(result.draftAction === 'none' &&
+							!(result.warnings?.length > 0)))
+			).length;
+			const totalSkippedPages =
+				skippedPages + versionedSkippedPages + classicSkippedPages;
+			const pageWarnings = versionedResults.flatMap(
+				(result) => result.warnings || []
+			);
+			const statusSuffix =
+				statusOnlyPages > 0
+					? `, ${statusOnlyPages} status warning(s)`
+					: '';
+
+			if (draftSavedPages > 0) {
+				const draftLabel = formatDraftNamesLabel(
+					savedDraftNames,
+					effectiveDraftName
+				);
+				const metaSuffix =
+					metadataOnlyPages > 0
+						? `, ${metadataOnlyPages} metadata-only updated`
+						: '';
+				pageLoader.succeed(
+					`Saved ${draftSavedPages} page(s) to ${draftLabel}${metaSuffix}${statusSuffix} (${totalSkippedPages} skipped)`
+				);
+			} else if (metadataOnlyPages > 0) {
+				pageLoader.succeed(
+					`Updated metadata for ${metadataOnlyPages} page(s)${statusSuffix} (0 saved to draft "${effectiveDraftName}", ${totalSkippedPages} skipped)`
+				);
+			} else if (statusOnlyPages > 0) {
+				pageLoader.succeed(
+					`No page changes saved (${statusOnlyPages} status warning(s), 0 saved to draft "${effectiveDraftName}", ${totalSkippedPages} skipped)`
+				);
+			} else {
+				pageLoader.succeed(
+					`Pages up to date (0 saved to draft "${effectiveDraftName}", ${totalSkippedPages} skipped)`
+				);
+			}
+
+			pageWarnings.forEach((warning) => {
+				log(warning, 'yellow');
+			});
+			log(
+				'Live pages were not updated. Publish your draft in the Raisely editor or run with --publish.',
+				'yellow'
 			);
 		} else {
-			pageLoader.succeed(
-				`Uploaded ${uploadedPages} page(s) (0 unchanged skipped)`
-			);
+			const uploadedPages = classicResults.length;
+			const totalClassicSkippedPages = skippedPages + classicSkippedPages;
+			if (totalClassicSkippedPages > 0 && uploadedPages === 0) {
+				pageLoader.succeed(
+					`Pages up to date (0 uploaded, ${totalClassicSkippedPages} unchanged skipped)`
+				);
+			} else if (totalClassicSkippedPages > 0) {
+				pageLoader.succeed(
+					`Uploaded ${uploadedPages} page(s) (${totalClassicSkippedPages} unchanged skipped)`
+				);
+			} else {
+				pageLoader.succeed(
+					`Uploaded ${uploadedPages} page(s) (0 unchanged skipped)`
+				);
+			}
+
+			if (fellBackToClassicOnly && requestedDraftName) {
+				log(
+					`Notice: --draft-name "${requestedDraftName}" is ignored because campaign versioning is off and page saves go live directly.`,
+					'yellow'
+				);
+			}
 		}
 	}
 

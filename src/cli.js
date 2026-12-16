@@ -99,6 +99,10 @@ export async function cli() {
 			'Deploy without asking for confirmation (non-interactive)'
 		)
 		.option('--all-pages', 'Upload every local page even when unchanged')
+		.option(
+			'--draft-name <name>',
+			'Name of the reusable draft to save page changes to when campaign versioning is enabled (default: "CLI deploy")'
+		)
 		.action(deploy);
 
 	program

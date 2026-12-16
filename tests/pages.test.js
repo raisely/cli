@@ -9,8 +9,13 @@ vi.mock('../src/actions/api.js', () => ({
 }));
 
 import {
+	DEFAULT_DRAFT_NAME,
+	deployVersionedPage,
 	getCampaignPages,
+	getChangedMetadata,
+	getOrganisationCampaignVersioning,
 	hasPageChanged,
+	savePageDraft,
 	uploadPage,
 } from '../src/actions/pages.js';
 
@@ -158,6 +163,745 @@ describe('uploadPage', () => {
 					path: '/about',
 				}),
 			},
+		});
+	});
+});
+
+describe('getOrganisationCampaignVersioning', () => {
+	beforeEach(() => {
+		vi.clearAllMocks();
+	});
+
+	test('returns true when enabled is true', async () => {
+		mocks.api.mockResolvedValueOnce({ data: { enabled: true } });
+
+		const result = await getOrganisationCampaignVersioning('org-1');
+
+		expect(mocks.api).toHaveBeenCalledWith({
+			path: '/organisations/org-1/campaign-versioning',
+			method: 'GET',
+		});
+		expect(result).toBe(true);
+	});
+
+	test('returns false when enabled is false', async () => {
+		mocks.api.mockResolvedValueOnce({ data: { enabled: false } });
+
+		const result = await getOrganisationCampaignVersioning('org-1');
+
+		expect(result).toBe(false);
+	});
+
+	test('returns false on 403 or 404', async () => {
+		mocks.api
+			.mockRejectedValueOnce(
+				Object.assign(new Error('Forbidden'), { status: 403 })
+			)
+			.mockRejectedValueOnce(
+				Object.assign(new Error('Not Found'), { status: 404 })
+			);
+
+		expect(await getOrganisationCampaignVersioning('org-1')).toBe(false);
+		expect(await getOrganisationCampaignVersioning('org-1')).toBe(false);
+	});
+
+	test('rethrows unexpected errors such as 500', async () => {
+		const serverError = Object.assign(new Error('Server Error'), {
+			status: 500,
+		});
+		mocks.api.mockRejectedValueOnce(serverError);
+
+		await expect(getOrganisationCampaignVersioning('org-1')).rejects.toBe(
+			serverError
+		);
+	});
+});
+
+describe('getChangedMetadata', () => {
+	test('returns only changed metadata fields including metaTitle, excluding body and status', () => {
+		const remote = makePage({
+			metaTitle: 'Old Meta Title',
+			title: 'About Us',
+			status: 'PUBLISHED',
+		});
+		const local = makePage({
+			metaTitle: 'New Meta Title',
+			title: 'About Our Team',
+			status: 'DRAFT',
+			body: [{ type: 'row', blocks: [{ type: 'text', text: 'New' }] }],
+		});
+
+		expect(getChangedMetadata(remote, local)).toEqual({
+			title: 'About Our Team',
+			metaTitle: 'New Meta Title',
+		});
+	});
+
+	test('returns empty object when only body or status changed', () => {
+		const remote = makePage();
+		const local = makePage({
+			status: 'DRAFT',
+			body: [{ type: 'row', blocks: [{ type: 'text', text: 'Edited' }] }],
+		});
+
+		expect(getChangedMetadata(remote, local)).toEqual({});
+	});
+});
+
+describe('savePageDraft', () => {
+	beforeEach(() => {
+		vi.clearAllMocks();
+	});
+
+	test('creates a new draft named "CLI deploy" by default when no matching draft exists', async () => {
+		const newBody = [
+			{ type: 'row', blocks: [{ type: 'text', text: 'Updated' }] },
+		];
+		mocks.api
+			.mockResolvedValueOnce({
+				data: { live: null, drafts: [], openDraft: null },
+			})
+			.mockResolvedValueOnce({
+				data: { uuid: 'draft-1', name: DEFAULT_DRAFT_NAME },
+			});
+
+		const result = await savePageDraft('page-1', {
+			body: newBody,
+			title: 'About Us',
+		});
+
+		expect(result).toEqual({
+			action: 'created',
+			draftName: 'CLI deploy',
+			draftUuid: 'draft-1',
+		});
+		expect(mocks.api).toHaveBeenNthCalledWith(1, {
+			path: '/pages/page-1/drafts',
+			method: 'GET',
+		});
+		expect(mocks.api).toHaveBeenNthCalledWith(2, {
+			path: '/pages/page-1/drafts',
+			method: 'POST',
+			json: {
+				data: {
+					name: 'CLI deploy',
+					body: newBody,
+					title: 'About Us',
+				},
+			},
+		});
+	});
+
+	test('reuses existing openDraft and updates in place with lockVersion when body differs', async () => {
+		const oldBody = [
+			{ type: 'row', blocks: [{ type: 'text', text: 'Old' }] },
+		];
+		const newBody = [
+			{ type: 'row', blocks: [{ type: 'text', text: 'New' }] },
+		];
+		mocks.api
+			.mockResolvedValueOnce({
+				data: {
+					drafts: [
+						{ uuid: 'draft-1', name: 'CLI deploy', lockVersion: 3 },
+					],
+					openDraft: {
+						uuid: 'draft-1',
+						name: 'CLI deploy',
+						lockVersion: 3,
+						body: oldBody,
+					},
+				},
+			})
+			.mockResolvedValueOnce({
+				data: { uuid: 'draft-1', name: 'CLI deploy', lockVersion: 4 },
+			});
+
+		const result = await savePageDraft('page-1', {
+			body: newBody,
+			title: 'About Us',
+			draftName: 'cli deploy',
+		});
+
+		expect(result).toEqual({
+			action: 'updated',
+			draftName: 'CLI deploy',
+			draftUuid: 'draft-1',
+		});
+		expect(mocks.api).toHaveBeenCalledTimes(2);
+		expect(mocks.api).toHaveBeenNthCalledWith(2, {
+			path: '/pages/page-1/drafts/draft-1',
+			method: 'PATCH',
+			json: {
+				data: {
+					body: newBody,
+					title: 'About Us',
+					lockVersion: 3,
+				},
+			},
+		});
+	});
+
+	test('skips draft PATCH when existing open draft already has identical body', async () => {
+		const sameBody = [
+			{ type: 'row', blocks: [{ type: 'text', text: 'Same' }] },
+		];
+		mocks.api.mockResolvedValueOnce({
+			data: {
+				drafts: [
+					{ uuid: 'draft-1', name: 'CLI deploy', lockVersion: 2 },
+				],
+				openDraft: {
+					uuid: 'draft-1',
+					name: 'CLI deploy',
+					lockVersion: 2,
+					body: sameBody,
+				},
+			},
+		});
+
+		const result = await savePageDraft('page-1', {
+			body: sameBody,
+			title: 'About Us',
+		});
+
+		expect(result).toEqual({
+			action: 'skipped',
+			draftName: 'CLI deploy',
+			draftUuid: 'draft-1',
+		});
+		expect(mocks.api).toHaveBeenCalledTimes(1);
+	});
+
+	test('fetches edition body when matching draft is not openDraft', async () => {
+		const localBody = [
+			{ type: 'row', blocks: [{ type: 'text', text: 'Local' }] },
+		];
+		mocks.api
+			.mockResolvedValueOnce({
+				data: {
+					drafts: [
+						{ uuid: 'draft-other', name: 'Other', lockVersion: 1 },
+						{
+							uuid: 'draft-cli',
+							name: 'CLI deploy',
+							lockVersion: 5,
+						},
+					],
+					openDraft: {
+						uuid: 'draft-other',
+						name: 'Other',
+						lockVersion: 1,
+						body: [],
+					},
+				},
+			})
+			.mockResolvedValueOnce({
+				data: {
+					uuid: 'draft-cli',
+					name: 'CLI deploy',
+					lockVersion: 5,
+					body: localBody,
+				},
+			});
+
+		const result = await savePageDraft('page-1', {
+			body: localBody,
+			title: 'About Us',
+		});
+
+		expect(result).toEqual({
+			action: 'skipped',
+			draftName: 'CLI deploy',
+			draftUuid: 'draft-cli',
+		});
+		expect(mocks.api).toHaveBeenCalledTimes(2);
+		expect(mocks.api).toHaveBeenNthCalledWith(2, {
+			path: '/pages/page-1/editions/draft-cli',
+			method: 'GET',
+		});
+	});
+
+	test('retries with suffixed names (v2, v3) on 409 name_taken', async () => {
+		const body = [{ type: 'row', blocks: [] }];
+		const nameTakenErr = Object.assign(new Error('Name taken'), {
+			status: 409,
+			code: 'name_taken',
+		});
+		mocks.api
+			.mockResolvedValueOnce({
+				data: { drafts: [], openDraft: null },
+			})
+			.mockRejectedValueOnce(nameTakenErr)
+			.mockRejectedValueOnce(nameTakenErr)
+			.mockResolvedValueOnce({
+				data: { uuid: 'draft-3', name: 'CLI deploy v3' },
+			});
+
+		const result = await savePageDraft('page-1', {
+			body,
+			title: 'About Us',
+		});
+
+		expect(result).toEqual({
+			action: 'created',
+			draftName: 'CLI deploy v3',
+			draftUuid: 'draft-3',
+		});
+		expect(mocks.api).toHaveBeenNthCalledWith(2, {
+			path: '/pages/page-1/drafts',
+			method: 'POST',
+			json: { data: { name: 'CLI deploy', body, title: 'About Us' } },
+		});
+		expect(mocks.api).toHaveBeenNthCalledWith(3, {
+			path: '/pages/page-1/drafts',
+			method: 'POST',
+			json: { data: { name: 'CLI deploy v2', body, title: 'About Us' } },
+		});
+		expect(mocks.api).toHaveBeenNthCalledWith(4, {
+			path: '/pages/page-1/drafts',
+			method: 'POST',
+			json: { data: { name: 'CLI deploy v3', body, title: 'About Us' } },
+		});
+	});
+});
+
+describe('deployVersionedPage', () => {
+	beforeEach(() => {
+		vi.clearAllMocks();
+	});
+
+	test('splits changed metadata and changed body without sending body or status to PATCH /pages/:uuid', async () => {
+		const remote = makePage({ title: 'Old Title', status: 'PUBLISHED' });
+		const local = makePage({
+			title: 'New Title',
+			metaTitle: 'SEO Title',
+			status: 'PUBLISHED',
+			body: [{ type: 'row', blocks: [{ type: 'text', text: 'Edited' }] }],
+		});
+
+		mocks.api
+			.mockResolvedValueOnce({ data: { drafts: [], openDraft: null } })
+			.mockResolvedValueOnce({ data: { uuid: 'page-1' } })
+			.mockResolvedValueOnce({
+				data: { uuid: 'draft-1', name: 'Spring release' },
+			});
+
+		const result = await deployVersionedPage({
+			pageData: local,
+			remotePage: remote,
+			draftName: 'Spring release',
+		});
+
+		expect(result).toEqual({
+			mode: 'versioned',
+			metadataUpdated: true,
+			draftAction: 'created',
+			draftName: 'Spring release',
+			warnings: [],
+		});
+
+		expect(mocks.api).toHaveBeenNthCalledWith(2, {
+			path: '/pages/page-1?private=1',
+			method: 'PATCH',
+			json: {
+				data: {
+					title: 'New Title',
+					metaTitle: 'SEO Title',
+				},
+			},
+		});
+		expect(mocks.api).toHaveBeenNthCalledWith(3, {
+			path: '/pages/page-1/drafts',
+			method: 'POST',
+			json: {
+				data: {
+					name: 'Spring release',
+					body: local.body,
+					title: 'New Title',
+				},
+			},
+		});
+	});
+
+	test('does not write draft when metadata PATCH fails', async () => {
+		const remote = makePage({ title: 'Old Title' });
+		const local = makePage({
+			title: 'New Title',
+			body: [{ type: 'row', blocks: [{ type: 'text', text: 'Edited' }] }],
+		});
+		const metadataError = Object.assign(new Error('Invalid path'), {
+			status: 400,
+		});
+
+		mocks.api
+			.mockResolvedValueOnce({ data: { drafts: [], openDraft: null } })
+			.mockRejectedValueOnce(metadataError);
+
+		await expect(
+			deployVersionedPage({ pageData: local, remotePage: remote })
+		).rejects.toBe(metadataError);
+
+		expect(mocks.api).toHaveBeenCalledTimes(2);
+		expect(mocks.api).not.toHaveBeenCalledWith(
+			expect.objectContaining({
+				path: '/pages/page-1/drafts',
+				method: 'POST',
+			})
+		);
+	});
+
+	test('rethrows 404 from GET editions/:uuid without falling back to live uploadPage', async () => {
+		const remote = makePage();
+		const local = makePage({
+			body: [{ type: 'row', blocks: [{ type: 'text', text: 'Edited' }] }],
+		});
+		const notFoundError = Object.assign(new Error('Edition not found'), {
+			status: 404,
+			code: 'not found',
+		});
+
+		mocks.api
+			.mockResolvedValueOnce({
+				data: {
+					drafts: [
+						{ uuid: 'draft-cli', name: 'CLI deploy', lockVersion: 1 },
+					],
+					openDraft: null,
+				},
+			})
+			.mockRejectedValueOnce(notFoundError);
+
+		await expect(
+			deployVersionedPage({ pageData: local, remotePage: remote })
+		).rejects.toBe(notFoundError);
+
+		expect(mocks.api).not.toHaveBeenCalledWith(
+			expect.objectContaining({
+				path: '/pages/page-1?private=1',
+				method: 'PATCH',
+			})
+		);
+	});
+
+	test('rethrows 404 from PATCH drafts/:uuid without falling back to live uploadPage', async () => {
+		const remote = makePage();
+		const local = makePage({
+			body: [{ type: 'row', blocks: [{ type: 'text', text: 'Edited' }] }],
+		});
+		const notFoundError = Object.assign(new Error('Draft not found'), {
+			status: 404,
+			code: 'not found',
+		});
+
+		mocks.api
+			.mockResolvedValueOnce({
+				data: {
+					drafts: [
+						{ uuid: 'draft-cli', name: 'CLI deploy', lockVersion: 2 },
+					],
+					openDraft: {
+						uuid: 'draft-cli',
+						name: 'CLI deploy',
+						lockVersion: 2,
+						body: [{ type: 'row', blocks: [] }],
+					},
+				},
+			})
+			.mockRejectedValueOnce(notFoundError);
+
+		await expect(
+			deployVersionedPage({ pageData: local, remotePage: remote })
+		).rejects.toBe(notFoundError);
+
+		expect(mocks.api).not.toHaveBeenCalledWith(
+			expect.objectContaining({
+				path: '/pages/page-1?private=1',
+				method: 'PATCH',
+			})
+		);
+	});
+
+	test('rethrows 404 from POST drafts without falling back to live uploadPage', async () => {
+		const remote = makePage();
+		const local = makePage({
+			body: [{ type: 'row', blocks: [{ type: 'text', text: 'Edited' }] }],
+		});
+		const notFoundError = Object.assign(new Error('Page not found'), {
+			status: 404,
+			code: 'not found',
+		});
+
+		mocks.api
+			.mockResolvedValueOnce({ data: { drafts: [], openDraft: null } })
+			.mockRejectedValueOnce(notFoundError);
+
+		await expect(
+			deployVersionedPage({ pageData: local, remotePage: remote })
+		).rejects.toBe(notFoundError);
+
+		expect(mocks.api).not.toHaveBeenCalledWith(
+			expect.objectContaining({
+				path: '/pages/page-1?private=1',
+				method: 'PATCH',
+			})
+		);
+	});
+
+	test('falls back to classic uploadPage when draft routes return 404 (feature flag off)', async () => {
+		const remote = makePage();
+		const local = makePage({
+			body: [{ type: 'row', blocks: [{ type: 'text', text: 'Edited' }] }],
+		});
+
+		mocks.api
+			.mockRejectedValueOnce(
+				Object.assign(new Error('Page drafts are not available'), {
+					status: 404,
+					code: 'not found',
+				})
+			)
+			.mockResolvedValueOnce({ data: { uuid: 'page-1' } });
+
+		const result = await deployVersionedPage({
+			pageData: local,
+			remotePage: remote,
+		});
+
+		expect(result.mode).toBe('classic-fallback');
+		expect(mocks.api).toHaveBeenNthCalledWith(2, {
+			path: '/pages/page-1?private=1',
+			method: 'PATCH',
+			json: {
+				data: expect.objectContaining({
+					body: local.body,
+					status: 'PUBLISHED',
+				}),
+			},
+		});
+	});
+
+	test('warns without sending status or calling unpublish when local status is DRAFT and remote is PUBLISHED', async () => {
+		const remote = makePage({ status: 'PUBLISHED', title: 'Old Title' });
+		const local = makePage({ status: 'DRAFT', title: 'New Title' });
+
+		mocks.api.mockResolvedValueOnce({ data: { uuid: 'page-1' } });
+
+		const result = await deployVersionedPage({
+			pageData: local,
+			remotePage: remote,
+		});
+
+		expect(result.mode).toBe('versioned');
+		expect(result.metadataUpdated).toBe(true);
+		expect(result.warnings).toHaveLength(1);
+		expect(result.warnings[0]).toMatch(
+			/unpublishing from the cli is not supported/i
+		);
+		expect(mocks.api).toHaveBeenCalledTimes(1);
+		expect(mocks.api).toHaveBeenCalledWith({
+			path: '/pages/page-1?private=1',
+			method: 'PATCH',
+			json: {
+				data: {
+					title: 'New Title',
+				},
+			},
+		});
+	});
+
+	test('saves draft and notes page remains offline when local status is PUBLISHED and remote is DRAFT', async () => {
+		const remote = makePage({ status: 'DRAFT' });
+		const local = makePage({
+			status: 'PUBLISHED',
+			body: [{ type: 'row', blocks: [{ type: 'text', text: 'Ready' }] }],
+		});
+
+		mocks.api
+			.mockResolvedValueOnce({ data: { drafts: [], openDraft: null } })
+			.mockResolvedValueOnce({
+				data: { uuid: 'draft-1', name: 'CLI deploy' },
+			});
+
+		const result = await deployVersionedPage({
+			pageData: local,
+			remotePage: remote,
+		});
+
+		expect(result.mode).toBe('versioned');
+		expect(result.draftAction).toBe('created');
+		expect(result.warnings).toHaveLength(1);
+		expect(result.warnings[0]).toMatch(/remains offline until published/i);
+		expect(mocks.api).not.toHaveBeenCalledWith(
+			expect.objectContaining({
+				path: '/pages/page-1?private=1',
+				method: 'PATCH',
+			})
+		);
+	});
+
+	test('updates a stale reusable draft when local body matches live and remotePage.hasDrafts is true', async () => {
+		const liveBody = [
+			{ type: 'row', blocks: [{ type: 'heading', text: 'Live' }] },
+		];
+		const staleDraftBody = [
+			{ type: 'row', blocks: [{ type: 'heading', text: 'Stale' }] },
+		];
+		const remote = makePage({ body: liveBody, hasDrafts: true });
+		const local = makePage({ body: liveBody });
+
+		mocks.api
+			.mockResolvedValueOnce({
+				data: {
+					drafts: [
+						{ uuid: 'draft-1', name: 'CLI deploy', lockVersion: 4 },
+					],
+					openDraft: {
+						uuid: 'draft-1',
+						name: 'CLI deploy',
+						lockVersion: 4,
+						body: staleDraftBody,
+					},
+				},
+			})
+			.mockResolvedValueOnce({
+				data: { uuid: 'draft-1', name: 'CLI deploy', lockVersion: 5 },
+			});
+
+		const result = await deployVersionedPage({
+			pageData: local,
+			remotePage: remote,
+		});
+
+		expect(result).toEqual({
+			mode: 'versioned',
+			metadataUpdated: false,
+			draftAction: 'updated',
+			draftName: 'CLI deploy',
+			warnings: [],
+		});
+		expect(mocks.api).toHaveBeenNthCalledWith(1, {
+			path: '/pages/page-1/drafts',
+			method: 'GET',
+		});
+		expect(mocks.api).toHaveBeenNthCalledWith(2, {
+			path: '/pages/page-1/drafts/draft-1',
+			method: 'PATCH',
+			json: {
+				data: {
+					body: liveBody,
+					title: 'About Us',
+					lockVersion: 4,
+				},
+			},
+		});
+	});
+
+	test('does not create a new draft when local body matches live, remotePage.hasDrafts is true, and only another draft exists', async () => {
+		const liveBody = [
+			{ type: 'row', blocks: [{ type: 'heading', text: 'Live' }] },
+		];
+		const remote = makePage({ body: liveBody, hasDrafts: true });
+		const local = makePage({ body: liveBody });
+
+		mocks.api.mockResolvedValueOnce({
+			data: {
+				drafts: [
+					{ uuid: 'draft-other', name: 'Spring copy', lockVersion: 1 },
+				],
+				openDraft: {
+					uuid: 'draft-other',
+					name: 'Spring copy',
+					lockVersion: 1,
+					body: [{ type: 'row', blocks: [] }],
+				},
+			},
+		});
+
+		const result = await deployVersionedPage({
+			pageData: local,
+			remotePage: remote,
+		});
+
+		expect(result).toEqual({
+			mode: 'versioned',
+			metadataUpdated: false,
+			draftAction: 'none',
+			draftName: null,
+			warnings: [],
+		});
+		expect(mocks.api).toHaveBeenCalledTimes(1);
+	});
+
+	test('reuses the highest suffixed open draft (e.g. CLI deploy v2) when no exact match exists', async () => {
+		const newBody = [
+			{ type: 'row', blocks: [{ type: 'heading', text: 'v4' }] },
+		];
+		mocks.api
+			.mockResolvedValueOnce({
+				data: {
+					drafts: [
+						{ uuid: 'draft-other', name: 'CLI deploy notes', lockVersion: 1 },
+						{ uuid: 'draft-v2', name: 'CLI deploy v2', lockVersion: 1 },
+						{ uuid: 'draft-v3', name: 'CLI deploy v3', lockVersion: 2 },
+					],
+					openDraft: {
+						uuid: 'draft-v3',
+						name: 'CLI deploy v3',
+						lockVersion: 2,
+						body: [{ type: 'row', blocks: [{ type: 'heading', text: 'v3' }] }],
+					},
+				},
+			})
+			.mockResolvedValueOnce({
+				data: { uuid: 'draft-v3', name: 'CLI deploy v3', lockVersion: 3 },
+			});
+
+		const result = await savePageDraft('page-1', {
+			body: newBody,
+			title: 'Home',
+			draftName: 'CLI deploy',
+		});
+
+		expect(result).toEqual({
+			action: 'updated',
+			draftName: 'CLI deploy v3',
+			draftUuid: 'draft-v3',
+		});
+		expect(mocks.api).toHaveBeenNthCalledWith(2, {
+			path: '/pages/page-1/drafts/draft-v3',
+			method: 'PATCH',
+			json: {
+				data: {
+					body: newBody,
+					title: 'Home',
+					lockVersion: 2,
+				},
+			},
+		});
+	});
+
+	test('does not fall back to classic uploadPage on 404 when remotePage is missing (nonexistent page UUID)', async () => {
+		const local = makePage({ uuid: 'missing-page-uuid' });
+
+		mocks.api.mockRejectedValueOnce(
+			Object.assign(new Error('Page not found'), {
+				status: 404,
+				code: 'not_found',
+			})
+		);
+
+		await expect(
+			deployVersionedPage({
+				pageData: local,
+				remotePage: undefined,
+			})
+		).rejects.toMatchObject({ status: 404, message: 'Page not found' });
+
+		expect(mocks.api).toHaveBeenCalledTimes(1);
+		expect(mocks.api).toHaveBeenCalledWith({
+			path: '/pages/missing-page-uuid/drafts',
+			method: 'GET',
 		});
 	});
 });
