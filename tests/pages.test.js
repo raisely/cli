@@ -10,12 +10,18 @@ vi.mock('../src/actions/api.js', () => ({
 
 import {
 	DEFAULT_DRAFT_NAME,
+	createPageDraft,
 	deployVersionedPage,
+	formatSessionDraftName,
 	getCampaignPages,
 	getChangedMetadata,
 	getOrganisationCampaignVersioning,
 	hasPageChanged,
+	isBodyBlockedByVersioningError,
+	isDraftConflictError,
+	isDraftPublishedError,
 	savePageDraft,
+	updatePageDraft,
 	uploadPage,
 } from '../src/actions/pages.js';
 
@@ -565,7 +571,11 @@ describe('deployVersionedPage', () => {
 			.mockResolvedValueOnce({
 				data: {
 					drafts: [
-						{ uuid: 'draft-cli', name: 'CLI deploy', lockVersion: 1 },
+						{
+							uuid: 'draft-cli',
+							name: 'CLI deploy',
+							lockVersion: 1,
+						},
 					],
 					openDraft: null,
 				},
@@ -598,7 +608,11 @@ describe('deployVersionedPage', () => {
 			.mockResolvedValueOnce({
 				data: {
 					drafts: [
-						{ uuid: 'draft-cli', name: 'CLI deploy', lockVersion: 2 },
+						{
+							uuid: 'draft-cli',
+							name: 'CLI deploy',
+							lockVersion: 2,
+						},
 					],
 					openDraft: {
 						uuid: 'draft-cli',
@@ -807,7 +821,11 @@ describe('deployVersionedPage', () => {
 		mocks.api.mockResolvedValueOnce({
 			data: {
 				drafts: [
-					{ uuid: 'draft-other', name: 'Spring copy', lockVersion: 1 },
+					{
+						uuid: 'draft-other',
+						name: 'Spring copy',
+						lockVersion: 1,
+					},
 				],
 				openDraft: {
 					uuid: 'draft-other',
@@ -903,5 +921,160 @@ describe('deployVersionedPage', () => {
 			path: '/pages/missing-page-uuid/drafts',
 			method: 'GET',
 		});
+	});
+});
+
+describe('session draft helpers', () => {
+	beforeEach(() => {
+		vi.clearAllMocks();
+	});
+
+	test('formatSessionDraftName formats date as "CLI session YYYY-MM-DD"', () => {
+		const date = new Date('2026-12-13T18:30:00.000Z');
+		expect(formatSessionDraftName(date)).toBe('CLI session 2026-12-13');
+	});
+
+	test('createPageDraft returns lockVersion and retries on 409 name_taken', async () => {
+		const body = [{ type: 'row', blocks: [] }];
+		const nameTakenErr = Object.assign(new Error('Name taken'), {
+			status: 409,
+			code: 'name_taken',
+		});
+		mocks.api.mockRejectedValueOnce(nameTakenErr).mockResolvedValueOnce({
+			data: {
+				uuid: 'draft-2',
+				name: 'CLI session 2026-12-13 v2',
+				lockVersion: 1,
+			},
+		});
+
+		const result = await createPageDraft('page-1', {
+			body,
+			title: 'Home',
+			draftName: 'CLI session 2026-12-13',
+		});
+
+		expect(result).toEqual({
+			action: 'created',
+			draftName: 'CLI session 2026-12-13 v2',
+			draftUuid: 'draft-2',
+			lockVersion: 1,
+		});
+		expect(mocks.api).toHaveBeenNthCalledWith(1, {
+			path: '/pages/page-1/drafts',
+			method: 'POST',
+			json: {
+				data: {
+					name: 'CLI session 2026-12-13',
+					body,
+					title: 'Home',
+				},
+			},
+		});
+		expect(mocks.api).toHaveBeenNthCalledWith(2, {
+			path: '/pages/page-1/drafts',
+			method: 'POST',
+			json: {
+				data: {
+					name: 'CLI session 2026-12-13 v2',
+					body,
+					title: 'Home',
+				},
+			},
+		});
+	});
+
+	test('updatePageDraft sends PATCH with lockVersion and returns updated lockVersion', async () => {
+		const body = [{ type: 'row', blocks: [{ type: 'text', text: 'v2' }] }];
+		mocks.api.mockResolvedValueOnce({
+			data: {
+				uuid: 'draft-1',
+				name: 'CLI session 2026-12-13',
+				lockVersion: 4,
+			},
+		});
+
+		const result = await updatePageDraft('page-1', 'draft-1', {
+			body,
+			title: 'Home',
+			lockVersion: 3,
+		});
+
+		expect(result).toEqual({
+			action: 'updated',
+			draftUuid: 'draft-1',
+			draftName: 'CLI session 2026-12-13',
+			lockVersion: 4,
+		});
+		expect(mocks.api).toHaveBeenCalledWith({
+			path: '/pages/page-1/drafts/draft-1',
+			method: 'PATCH',
+			json: {
+				data: {
+					body,
+					title: 'Home',
+					lockVersion: 3,
+				},
+			},
+		});
+	});
+
+	test('error classifiers distinguish draft_published, conflict, and body 400 errors', () => {
+		expect(
+			isDraftPublishedError({ status: 409, code: 'draft_published' })
+		).toBe(true);
+		expect(isDraftPublishedError({ status: 409, code: 'conflict' })).toBe(
+			false
+		);
+
+		expect(isDraftConflictError({ status: 409, code: 'conflict' })).toBe(
+			true
+		);
+		expect(
+			isDraftConflictError({ status: 409, code: 'draft_published' })
+		).toBe(false);
+
+		expect(
+			isBodyBlockedByVersioningError({
+				status: 400,
+				field: 'body',
+				subcode: 'versioning_enabled',
+			})
+		).toBe(true);
+		expect(
+			isBodyBlockedByVersioningError({
+				status: 400,
+				errors: [
+					{
+						field: 'body',
+						code: 'invalid value',
+						message:
+							'Page content is saved to a draft. Use PATCH /pages/{page}/drafts/{draft} to save it.',
+					},
+				],
+			})
+		).toBe(true);
+		expect(
+			isBodyBlockedByVersioningError({
+				status: 400,
+				field: 'body',
+				code: 'invalid value',
+				message: 'Invalid Handlebars expression in body',
+			})
+		).toBe(false);
+		expect(
+			isBodyBlockedByVersioningError({
+				status: 400,
+				field: 'path',
+				subcode: 'versioning_enabled',
+			})
+		).toBe(false);
+		expect(
+			isBodyBlockedByVersioningError({
+				status: 500,
+				field: 'body',
+				subcode: 'versioning_enabled',
+			})
+		).toBe(false);
 	});
 });
