@@ -1035,19 +1035,46 @@ describe('session draft helpers', () => {
 		).toBe(false);
 
 		expect(
-			isBodyBlockedByVersioningError({ status: 400, field: 'body' })
+			isBodyBlockedByVersioningError({
+				status: 400,
+				field: 'body',
+				subcode: 'versioning_enabled',
+			})
 		).toBe(true);
 		expect(
 			isBodyBlockedByVersioningError({
 				status: 400,
-				errors: [{ field: 'body', code: 'invalid value' }],
+				errors: [
+					{
+						field: 'body',
+						code: 'invalid value',
+						message:
+							'Page content is saved to a draft. Use PATCH /pages/{page}/drafts/{draft} to save it.',
+					},
+				],
 			})
 		).toBe(true);
 		expect(
-			isBodyBlockedByVersioningError({ status: 400, field: 'path' })
+			isBodyBlockedByVersioningError({
+				status: 400,
+				field: 'body',
+				code: 'invalid value',
+				message: 'Invalid Handlebars expression in body',
+			})
 		).toBe(false);
 		expect(
-			isBodyBlockedByVersioningError({ status: 500, field: 'body' })
+			isBodyBlockedByVersioningError({
+				status: 400,
+				field: 'path',
+				subcode: 'versioning_enabled',
+			})
+		).toBe(false);
+		expect(
+			isBodyBlockedByVersioningError({
+				status: 500,
+				field: 'body',
+				subcode: 'versioning_enabled',
+			})
 		).toBe(false);
 	});
 });

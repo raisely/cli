@@ -170,19 +170,30 @@ export function isDraftRoutesUnavailableError(error) {
 	return getErrorCode(error) !== 'draft_deleted';
 }
 
+const BODY_VERSIONING_MESSAGE_PATTERN = /saved to a draft|\/drafts\//i;
+
+function isVersioningBodyErrorEntry(entry) {
+	if (!entry || entry.field !== 'body') return false;
+	if (entry.subcode === 'versioning_enabled') return true;
+	return (
+		typeof entry.message === 'string' &&
+		BODY_VERSIONING_MESSAGE_PATTERN.test(entry.message)
+	);
+}
+
 export function isBodyBlockedByVersioningError(error) {
 	if (error?.status !== 400) return false;
-	if (error?.field === 'body') return true;
+	if (isVersioningBodyErrorEntry(error)) return true;
 	if (
 		Array.isArray(error?.errors) &&
-		error.errors.some((err) => err?.field === 'body')
+		error.errors.some(isVersioningBodyErrorEntry)
 	) {
 		return true;
 	}
-	if (error?.body?.field === 'body') return true;
+	if (isVersioningBodyErrorEntry(error?.body)) return true;
 	if (
 		Array.isArray(error?.body?.errors) &&
-		error.body.errors.some((err) => err?.field === 'body')
+		error.body.errors.some(isVersioningBodyErrorEntry)
 	) {
 		return true;
 	}

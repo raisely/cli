@@ -879,11 +879,16 @@ describe('start campaign versioning mode', () => {
 				},
 			},
 			uploadPageFn: async () => {
-				throw Object.assign(new Error('400 invalid value on body'), {
-					status: 400,
-					field: 'body',
-					code: 'invalid value',
-				});
+				throw Object.assign(
+					new Error(
+						'Page content is saved to a draft. Use PATCH /pages/{page}/drafts/{draft} to save it.'
+					),
+					{
+						status: 400,
+						field: 'body',
+						code: 'invalid value',
+					}
+				);
 			},
 			errorFn: () => {
 				errorFnCalls += 1;
@@ -895,6 +900,43 @@ describe('start campaign versioning mode', () => {
 		assert.equal(loaders[0].succeeded, false);
 		assert.match(loaders[0].failed, /campaign versioning.*turned on/i);
 		assert.match(loaders[0].failed, /restart `raisely start`/i);
+	});
+
+	test('classic mode delegates genuine body validation 400 errors to errorFn', async () => {
+		const { oraFn } = createOraHarness();
+		const capturedErrors = [];
+
+		await handleCampaignChange('/repo/campaigns/acme/pages/home.json', {
+			campaignsDir: '/repo/campaigns',
+			config: { campaigns: ['campaign-1'] },
+			versioningEnabled: false,
+			fsModule: {
+				readFileSync() {
+					return JSON.stringify(makePage());
+				},
+			},
+			uploadPageFn: async () => {
+				throw Object.assign(
+					new Error('Invalid Handlebars expression in body'),
+					{
+						status: 400,
+						field: 'body',
+						code: 'invalid value',
+					}
+				);
+			},
+			errorFn: (e, loader) => {
+				capturedErrors.push(e);
+				loader.fail(e.message);
+			},
+			oraFn,
+		});
+
+		assert.equal(capturedErrors.length, 1);
+		assert.match(
+			capturedErrors[0].message,
+			/Invalid Handlebars expression/
+		);
 	});
 
 	test('classic mode delegates non-body 400 errors to errorFn as before', async () => {
