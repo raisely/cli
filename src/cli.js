@@ -109,14 +109,40 @@ export async function cli() {
 		)
 		.option(
 			'--confirm-stale',
-			'Publish drafts even if another version was published after the draft was created (requires --publish)'
+			'Publish drafts even if another version was published after the draft was created (requires --publish; resolves 409 stale_base conflicts)'
+		)
+		.addHelpText(
+			'after',
+			`
+Campaign versioning modes:
+  ON:  Page body changes save to a reusable draft (default "CLI deploy", override with
+       --draft-name) and do not go live unless --publish is passed. Changed page metadata
+       updates directly. Local status changes to "DRAFT" are not applied via CLI
+       (unpublish in the Raisely editor instead). If publishing fails with a 409
+       stale_base conflict, re-run with --publish --confirm-stale.
+  OFF: Changed pages overwrite live immediately with no version history. Unchanged pages
+       are skipped unless --all-pages is passed. --draft-name and --publish are ignored.
+
+Exit codes:
+  Exits 0 on full success, or 1 if validation, styles, components, or any page
+  upload/publish fails (including stale_base conflicts).
+`
 		)
 		.action(deploy);
 
 	program
 		.command('start')
 		.description(
-			'Start a watcher instance. Updates configured Raisely campaigns when component or style changes are made locally'
+			'Start a watcher instance. Uploads local changes to styles, components, and pages to configured Raisely campaigns'
+		)
+		.addHelpText(
+			'after',
+			`
+Campaign versioning modes:
+  ON:  Page edits save to a per-session draft (e.g. "CLI session YYYY-MM-DD") and are
+       not published live.
+  OFF: Page edits overwrite the live page immediately with no version history.
+`
 		)
 		.action(start);
 
@@ -146,6 +172,15 @@ export async function cli() {
 		)
 		.option('--port <port>', 'Override the local server port', parsePort, 8015)
 		.option('--no-open', 'Do not open a browser window')
+		.addHelpText(
+			'after',
+			`
+Notes:
+  Previews local styles, components, and page JSON overrides from
+  campaigns/<campaign-path>/pages/ regardless of campaign versioning state.
+  Remote web drafts are not proxied.
+`
+		)
 		.action(local);
 
 	program
