@@ -179,6 +179,15 @@ async function runPreflightValidation({ config }) {
 }
 
 export default async function deploy(options = {}) {
+	if (options.confirmStale && !options.publish) {
+		log(
+			'Error: --confirm-stale can only be used together with --publish.',
+			'red'
+		);
+		process.exitCode = 1;
+		return;
+	}
+
 	const cwd = process.cwd();
 	const layout = detectLayout(cwd);
 	if (shouldRefuseLayoutForCommand('deploy', layout)) {
@@ -345,7 +354,7 @@ export default async function deploy(options = {}) {
 	const effectiveDraftName = requestedDraftName || DEFAULT_DRAFT_NAME;
 
 	const versioningByOrg = new Map();
-	if (localPages.length > 0 || requestedDraftName) {
+	if (localPages.length > 0 || requestedDraftName || options.publish) {
 		const relevantCampaignUuids =
 			localPages.length > 0
 				? [...new Set(localPages.map((page) => page.campaignUuid))]
@@ -390,6 +399,12 @@ export default async function deploy(options = {}) {
 	if (requestedDraftName && !hasAnyVersioningOrg) {
 		log(
 			`Notice: --draft-name "${requestedDraftName}" is ignored because campaign versioning is off and page saves go live directly.`,
+			'yellow'
+		);
+	}
+	if (options.publish && !hasAnyVersioningOrg) {
+		log(
+			'Notice: --publish is not needed because campaign versioning is off and page saves already go live immediately.',
 			'yellow'
 		);
 	}
@@ -539,6 +554,8 @@ export default async function deploy(options = {}) {
 							pageData,
 							remotePage,
 							draftName: effectiveDraftName,
+							publish: Boolean(options.publish),
+							confirmStale: Boolean(options.confirmStale),
 							...(preloadedDraftsByPage.has(pageData.uuid)
 								? {
 										preloadedDrafts:
@@ -610,10 +627,14 @@ export default async function deploy(options = {}) {
 				log(toErrorMessage(err, String(err)), 'red');
 			});
 		} else if (usedVersioning) {
+			const publishedPages = versionedResults.filter(
+				(result) => result.published === true
+			).length;
 			const draftSavedResults = versionedResults.filter(
 				(result) =>
-					result.draftAction === 'created' ||
-					result.draftAction === 'updated'
+					!result.published &&
+					(result.draftAction === 'created' ||
+						result.draftAction === 'updated')
 			);
 			const draftSavedPages = draftSavedResults.length;
 			const savedDraftNames = draftSavedResults.map(
@@ -622,18 +643,21 @@ export default async function deploy(options = {}) {
 			const metadataOnlyPages = versionedResults.filter(
 				(result) =>
 					result.metadataUpdated &&
+					!result.published &&
 					result.draftAction !== 'created' &&
 					result.draftAction !== 'updated'
 			).length;
 			const statusOnlyPages = versionedResults.filter(
 				(result) =>
 					!result.metadataUpdated &&
+					!result.published &&
 					result.draftAction === 'none' &&
 					(result.warnings?.length || 0) > 0
 			).length;
 			const versionedSkippedPages = versionedResults.filter(
 				(result) =>
 					!result.metadataUpdated &&
+					!result.published &&
 					(result.draftAction === 'skipped' ||
 						(result.draftAction === 'none' &&
 							!(result.warnings?.length > 0)))
@@ -648,7 +672,15 @@ export default async function deploy(options = {}) {
 					? `, ${statusOnlyPages} status warning(s)`
 					: '';
 
-			if (draftSavedPages > 0) {
+			if (publishedPages > 0) {
+				const metaSuffix =
+					metadataOnlyPages > 0
+						? `, ${metadataOnlyPages} metadata-only updated`
+						: '';
+				pageLoader.succeed(
+					`Published ${publishedPages} page(s)${metaSuffix}${statusSuffix} (${totalSkippedPages} skipped)`
+				);
+			} else if (draftSavedPages > 0) {
 				const draftLabel = formatDraftNamesLabel(
 					savedDraftNames,
 					effectiveDraftName
@@ -662,25 +694,39 @@ export default async function deploy(options = {}) {
 				);
 			} else if (metadataOnlyPages > 0) {
 				pageLoader.succeed(
-					`Updated metadata for ${metadataOnlyPages} page(s)${statusSuffix} (0 saved to draft "${effectiveDraftName}", ${totalSkippedPages} skipped)`
+					`Updated metadata for ${metadataOnlyPages} page(s)${statusSuffix} (${
+						options.publish
+							? '0 published'
+							: `0 saved to draft "${effectiveDraftName}"`
+					}, ${totalSkippedPages} skipped)`
 				);
 			} else if (statusOnlyPages > 0) {
 				pageLoader.succeed(
-					`No page changes saved (${statusOnlyPages} status warning(s), 0 saved to draft "${effectiveDraftName}", ${totalSkippedPages} skipped)`
+					`No page changes saved (${statusOnlyPages} status warning(s), ${
+						options.publish
+							? '0 published'
+							: `0 saved to draft "${effectiveDraftName}"`
+					}, ${totalSkippedPages} skipped)`
 				);
 			} else {
 				pageLoader.succeed(
-					`Pages up to date (0 saved to draft "${effectiveDraftName}", ${totalSkippedPages} skipped)`
+					`Pages up to date (${
+						options.publish
+							? '0 published'
+							: `0 saved to draft "${effectiveDraftName}"`
+					}, ${totalSkippedPages} skipped)`
 				);
 			}
 
 			pageWarnings.forEach((warning) => {
 				log(warning, 'yellow');
 			});
-			log(
-				'Live pages were not updated. Publish your draft in the Raisely editor or run with --publish.',
-				'yellow'
-			);
+			if (!options.publish) {
+				log(
+					'Live pages were not updated. Publish your draft in the Raisely editor or run with --publish.',
+					'yellow'
+				);
+			}
 		} else {
 			const uploadedPages = classicResults.length;
 			const totalClassicSkippedPages = skippedPages + classicSkippedPages;
@@ -701,6 +747,12 @@ export default async function deploy(options = {}) {
 			if (fellBackToClassicOnly && requestedDraftName) {
 				log(
 					`Notice: --draft-name "${requestedDraftName}" is ignored because campaign versioning is off and page saves go live directly.`,
+					'yellow'
+				);
+			}
+			if (fellBackToClassicOnly && options.publish) {
+				log(
+					'Notice: --publish is not needed because campaign versioning is off and page saves already go live immediately.',
 					'yellow'
 				);
 			}

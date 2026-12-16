@@ -1359,4 +1359,277 @@ describe('deploy command', () => {
 		expect(mocks.uploadPage).not.toHaveBeenCalled();
 		expect(process.exitCode).toBe(1);
 	});
+
+	test('rejects --confirm-stale without --publish with a clear error and exit code 1', async () => {
+		await deploy({ confirmStale: true });
+
+		expect(process.exitCode).toBe(1);
+		expect(mocks.log).toHaveBeenCalledWith(
+			expect.stringMatching(/--confirm-stale.*--publish/i),
+			'red'
+		);
+		expect(mocks.loadConfig).not.toHaveBeenCalled();
+		expect(mocks.uploadStyles).not.toHaveBeenCalled();
+		expect(mocks.uploadPage).not.toHaveBeenCalled();
+		expect(mocks.deployVersionedPage).not.toHaveBeenCalled();
+	});
+
+	test('--publish with campaign versioning on publishes drafts and omits the not-live reminder', async () => {
+		mocks.fs.existsSync.mockImplementation(
+			(target) => target !== '/repo/components'
+		);
+		mocks.getCampaign.mockResolvedValue({
+			data: {
+				uuid: 'campaign-uuid',
+				path: 'my-campaign',
+				organisationUuid: 'org-1',
+			},
+		});
+		mocks.getOrganisationCampaignVersioning.mockResolvedValue(true);
+		mocks.glob.mockResolvedValue(['campaigns/my-campaign/pages/home.json']);
+		mocks.fs.readFileSync.mockImplementation((target) => {
+			if (String(target).endsWith('home.json')) {
+				return JSON.stringify({
+					uuid: 'page-home',
+					campaignUuid: 'campaign-uuid',
+					title: 'Home',
+					body: [{ type: 'row', blocks: [{ text: 'Updated' }] }],
+				});
+			}
+			return '';
+		});
+		mocks.getCampaignPages.mockResolvedValue([
+			{
+				uuid: 'page-home',
+				campaignUuid: 'campaign-uuid',
+				title: 'Home',
+				body: [],
+			},
+		]);
+		mocks.deployVersionedPage.mockResolvedValueOnce({
+			mode: 'versioned',
+			metadataUpdated: false,
+			draftAction: 'created',
+			draftName: 'CLI deploy',
+			published: true,
+			warnings: [],
+		});
+
+		await deploy({ publish: true });
+
+		expect(mocks.deployVersionedPage).toHaveBeenCalledWith(
+			expect.objectContaining({
+				publish: true,
+				confirmStale: false,
+			})
+		);
+		const pageLoader = mocks.ora.mock.results.find(
+			(r) => r.value?.label === 'Uploading pages'
+		)?.value;
+		expect(pageLoader.succeed).toHaveBeenCalledWith(
+			'Published 1 page(s) (0 skipped)'
+		);
+		expect(mocks.log).not.toHaveBeenCalledWith(
+			expect.stringMatching(/Live pages were not updated/i),
+			'yellow'
+		);
+		expect(process.exitCode).toBeUndefined();
+	});
+
+	test('--publish --confirm-stale passes confirmStale: true to deployVersionedPage', async () => {
+		mocks.fs.existsSync.mockImplementation(
+			(target) => target !== '/repo/components'
+		);
+		mocks.getCampaign.mockResolvedValue({
+			data: {
+				uuid: 'campaign-uuid',
+				path: 'my-campaign',
+				organisationUuid: 'org-1',
+			},
+		});
+		mocks.getOrganisationCampaignVersioning.mockResolvedValue(true);
+		mocks.glob.mockResolvedValue(['campaigns/my-campaign/pages/home.json']);
+		mocks.fs.readFileSync.mockImplementation((target) => {
+			if (String(target).endsWith('home.json')) {
+				return JSON.stringify({
+					uuid: 'page-home',
+					campaignUuid: 'campaign-uuid',
+					title: 'Home',
+					body: [{ type: 'row', blocks: [{ text: 'Updated' }] }],
+				});
+			}
+			return '';
+		});
+		mocks.getCampaignPages.mockResolvedValue([
+			{
+				uuid: 'page-home',
+				campaignUuid: 'campaign-uuid',
+				title: 'Home',
+				body: [],
+			},
+		]);
+		mocks.deployVersionedPage.mockResolvedValueOnce({
+			mode: 'versioned',
+			metadataUpdated: false,
+			draftAction: 'updated',
+			draftName: 'CLI deploy',
+			published: true,
+			warnings: [],
+		});
+
+		await deploy({ publish: true, confirmStale: true });
+
+		expect(mocks.deployVersionedPage).toHaveBeenCalledWith(
+			expect.objectContaining({
+				publish: true,
+				confirmStale: true,
+			})
+		);
+		expect(process.exitCode).toBeUndefined();
+	});
+
+	test('--publish exits with code 1 and logs actionable error on 409 stale_base failure', async () => {
+		mocks.fs.existsSync.mockImplementation(
+			(target) => target !== '/repo/components'
+		);
+		mocks.getCampaign.mockResolvedValue({
+			data: {
+				uuid: 'campaign-uuid',
+				path: 'my-campaign',
+				organisationUuid: 'org-1',
+			},
+		});
+		mocks.getOrganisationCampaignVersioning.mockResolvedValue(true);
+		mocks.glob.mockResolvedValue(['campaigns/my-campaign/pages/home.json']);
+		mocks.fs.readFileSync.mockImplementation((target) => {
+			if (String(target).endsWith('home.json')) {
+				return JSON.stringify({
+					uuid: 'page-home',
+					campaignUuid: 'campaign-uuid',
+					title: 'Home',
+					body: [{ type: 'row', blocks: [{ text: 'Updated' }] }],
+				});
+			}
+			return '';
+		});
+		mocks.getCampaignPages.mockResolvedValue([
+			{
+				uuid: 'page-home',
+				campaignUuid: 'campaign-uuid',
+				title: 'Home',
+				body: [],
+			},
+		]);
+		const staleError = Object.assign(
+			new Error(
+				'Failed to publish page "Home" (draft "CLI deploy"): another version was published after this draft was created. Re-run with --publish --confirm-stale to publish anyway.'
+			),
+			{ status: 409, code: 'stale_base' }
+		);
+		mocks.deployVersionedPage.mockRejectedValueOnce(staleError);
+
+		await deploy({ publish: true });
+
+		expect(process.exitCode).toBe(1);
+		expect(mocks.log).toHaveBeenCalledWith(
+			expect.stringMatching(
+				/another version was published.*--publish --confirm-stale/i
+			),
+			'red'
+		);
+		expect(mocks.log).toHaveBeenCalledWith(
+			'Deploy failed: 1 page failed to upload.',
+			'red'
+		);
+		expect(mocks.log).not.toHaveBeenCalledWith('All done!', 'green');
+	});
+
+	test('classic mode prints a notice when --publish is passed and continues classic upload', async () => {
+		mocks.fs.existsSync.mockImplementation(
+			(target) => target !== '/repo/components'
+		);
+		mocks.getCampaign.mockResolvedValue({
+			data: {
+				uuid: 'campaign-uuid',
+				path: 'my-campaign',
+				organisationUuid: 'org-1',
+			},
+		});
+		mocks.getOrganisationCampaignVersioning.mockResolvedValue(false);
+		mocks.glob.mockResolvedValue(['campaigns/my-campaign/pages/home.json']);
+		mocks.fs.readFileSync.mockImplementation((target) => {
+			if (String(target).endsWith('home.json')) {
+				return JSON.stringify({
+					uuid: 'page-home',
+					campaignUuid: 'campaign-uuid',
+					body: [],
+				});
+			}
+			return '';
+		});
+
+		await deploy({ publish: true });
+
+		expect(mocks.uploadPage).toHaveBeenCalledTimes(1);
+		expect(mocks.deployVersionedPage).not.toHaveBeenCalled();
+		expect(mocks.log).toHaveBeenCalledWith(
+			expect.stringMatching(
+				/--publish is not needed.*go live immediately/i
+			),
+			'yellow'
+		);
+		expect(process.exitCode).toBeUndefined();
+	});
+
+	test('prints --publish classic-mode notice when draft routes return 404 (feature flag off)', async () => {
+		mocks.fs.existsSync.mockImplementation(
+			(target) => target !== '/repo/components'
+		);
+		mocks.getCampaign.mockResolvedValue({
+			data: {
+				uuid: 'campaign-uuid',
+				path: 'my-campaign',
+				organisationUuid: 'org-1',
+			},
+		});
+		mocks.getOrganisationCampaignVersioning.mockResolvedValue(true);
+		mocks.getCampaignPages.mockResolvedValue([
+			{
+				uuid: 'page-home',
+				campaignUuid: 'campaign-uuid',
+				path: '/',
+				title: 'Home',
+				status: 'PUBLISHED',
+				body: [{ type: 'row', blocks: [{ text: 'Old' }] }],
+			},
+		]);
+		mocks.getPageDrafts.mockRejectedValueOnce(
+			Object.assign(new Error('Page drafts are not available'), {
+				status: 404,
+				code: 'not found',
+			})
+		);
+		mocks.glob.mockResolvedValue(['campaigns/my-campaign/pages/home.json']);
+		mocks.fs.readFileSync.mockImplementation((target) => {
+			if (String(target).endsWith('home.json')) {
+				return JSON.stringify({
+					uuid: 'page-home',
+					campaignUuid: 'campaign-uuid',
+					body: [{ type: 'row', blocks: [{ text: 'Updated' }] }],
+				});
+			}
+			return '';
+		});
+
+		await deploy({ publish: true });
+
+		expect(mocks.uploadPage).toHaveBeenCalledTimes(1);
+		expect(mocks.log).toHaveBeenCalledWith(
+			expect.stringMatching(
+				/--publish is not needed.*go live immediately/i
+			),
+			'yellow'
+		);
+		expect(process.exitCode).toBeUndefined();
+	});
 });
