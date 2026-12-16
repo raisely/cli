@@ -1,5 +1,6 @@
 import { program } from 'commander';
 import chalk from 'chalk';
+import _ from 'lodash';
 import ora from 'ora';
 import fs from 'fs';
 import path from 'path';
@@ -51,6 +52,7 @@ export function createStartSessionState({
 	return {
 		draftName,
 		draftsByPage: new Map(),
+		lastBodyByPage: new Map(),
 		remotePagesByCampaign: new Map(),
 		remotePagesLoadingByCampaign: new Map(),
 		pendingByPage: new Map(),
@@ -198,9 +200,20 @@ async function uploadVersionedPage(
 		const existingSessionDraft = sessionState.draftsByPage.get(
 			pageData.uuid
 		);
+		if (!sessionState.lastBodyByPage) {
+			sessionState.lastBodyByPage = new Map();
+		}
+		const previousBody = existingSessionDraft
+			? sessionState.lastBodyByPage.get(pageData.uuid)
+			: remotePage?.body;
+		const bodyChanged =
+			pageData.body !== undefined &&
+			(previousBody === undefined ||
+				!_.isEqual(previousBody, pageData.body));
 		let recoveryReason = null;
+		let draftSaved = false;
 
-		if (pageData.body !== undefined) {
+		if (bodyChanged) {
 			let shouldCreateDraft = !existingSessionDraft;
 
 			if (existingSessionDraft) {
@@ -226,13 +239,20 @@ async function uploadVersionedPage(
 								: existingSessionDraft.lockVersion),
 						name: updated?.draftName || existingSessionDraft.name,
 					});
+					sessionState.lastBodyByPage.set(
+						pageData.uuid,
+						_.cloneDeep(pageData.body)
+					);
+					draftSaved = true;
 				} catch (err) {
 					if (isDraftPublishedError(err)) {
 						sessionState.draftsByPage.delete(pageData.uuid);
+						sessionState.lastBodyByPage.delete(pageData.uuid);
 						recoveryReason = 'published';
 						shouldCreateDraft = true;
 					} else if (err?.status === 404) {
 						sessionState.draftsByPage.delete(pageData.uuid);
+						sessionState.lastBodyByPage.delete(pageData.uuid);
 						recoveryReason = 'deleted';
 						shouldCreateDraft = true;
 					} else if (isDraftConflictError(err)) {
@@ -259,6 +279,11 @@ async function uploadVersionedPage(
 						lockVersion: created?.lockVersion ?? 1,
 						name: created?.draftName || sessionState.draftName,
 					});
+					sessionState.lastBodyByPage.set(
+						pageData.uuid,
+						_.cloneDeep(pageData.body)
+					);
+					draftSaved = true;
 				} catch (err) {
 					if (err?.status === 404) {
 						loader.fail(
@@ -301,12 +326,12 @@ async function uploadVersionedPage(
 			logFn(recoveryMessage, 'yellow');
 		}
 
-		if (currentDraft) {
+		if (draftSaved && currentDraft) {
 			loader.succeed(`Saved ${relative} to draft "${currentDraft.name}"`);
 		} else if (hasChangedMetadata) {
 			loader.succeed(`Saved metadata for ${relative}`);
 		} else {
-			loader.succeed();
+			loader.succeed(`No changes in ${relative}`);
 		}
 	});
 }

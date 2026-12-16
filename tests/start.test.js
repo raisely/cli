@@ -579,7 +579,21 @@ describe('start campaign versioning mode', () => {
 				sessionState,
 				fsModule: {
 					readFileSync() {
-						return JSON.stringify(makePage());
+						return JSON.stringify(
+							makePage({
+								body: [
+									{
+										type: 'row',
+										blocks: [
+											{
+												type: 'heading',
+												text: `Edit ${updatedCalls.length + 1}`,
+											},
+										],
+									},
+								],
+							})
+						);
 					},
 				},
 				getCampaignPagesFn: async () => [remotePage],
@@ -760,7 +774,17 @@ describe('start campaign versioning mode', () => {
 			sessionState,
 			fsModule: {
 				readFileSync() {
-					return JSON.stringify(makePage({ title: 'Changed Title' }));
+					return JSON.stringify(
+						makePage({
+							title: 'Changed Title',
+							body: [
+								{
+									type: 'row',
+									blocks: [{ type: 'heading', text: 'Edited' }],
+								},
+							],
+						})
+					);
 				},
 			},
 			getCampaignPagesFn: async () => [remotePage],
@@ -1105,7 +1129,18 @@ describe('start campaign versioning mode', () => {
 				sessionState,
 				fsModule: {
 					readFileSync() {
-						return JSON.stringify(remotePage);
+						return JSON.stringify(
+							makePage({
+								uuid: 'page-1',
+								title: 'Home',
+								body: [
+									{
+										type: 'row',
+										blocks: [{ type: 'heading', text: 'Edited' }],
+									},
+								],
+							})
+						);
 					},
 				},
 				getCampaignPagesFn: async () => {
@@ -1161,6 +1196,8 @@ describe('start campaign versioning mode', () => {
 		let createCalls = 0;
 		let updateCalls = 0;
 
+		let saveIndex = 0;
+
 		registerStartWatchers(
 			{
 				campaignsDir: '/repo/campaigns',
@@ -1175,7 +1212,22 @@ describe('start campaign versioning mode', () => {
 				logFn: () => {},
 				fsModule: {
 					readFileSync() {
-						return JSON.stringify(makePage());
+						saveIndex += 1;
+						return JSON.stringify(
+							makePage({
+								body: [
+									{
+										type: 'row',
+										blocks: [
+											{
+												type: 'heading',
+												text: `Edit ${saveIndex}`,
+											},
+										],
+									},
+								],
+							})
+						);
 					},
 				},
 				getCampaignPagesFn: async () => [makePage()],
@@ -1214,5 +1266,92 @@ describe('start campaign versioning mode', () => {
 		assert.equal(updateCalls, 1);
 		assert.equal(loaders[0].succeeded, true);
 		assert.equal(loaders[1].succeeded, true);
+	});
+
+	test('skips draft writes when only metadata changes or body is unchanged', async () => {
+		const remotePage = makePage({
+			title: 'Home',
+			metaDescription: 'Old desc',
+		});
+		const sessionState = createStartSessionState({
+			draftName: 'CLI session 2026-12-13',
+		});
+		const { oraFn, loaders } = createOraHarness();
+		let createCalls = 0;
+		let updateCalls = 0;
+		let metadataCalls = 0;
+		let currentPage = { ...remotePage, metaDescription: 'New desc' };
+
+		const invoke = () =>
+			handleCampaignChange('/repo/campaigns/acme/pages/home.json', {
+				campaignsDir: '/repo/campaigns',
+				config: { campaigns: ['campaign-1'] },
+				versioningEnabled: true,
+				sessionState,
+				fsModule: {
+					readFileSync() {
+						return JSON.stringify(currentPage);
+					},
+				},
+				getCampaignPagesFn: async () => [remotePage],
+				uploadPageMetadataFn: async () => {
+					metadataCalls += 1;
+				},
+				createPageDraftFn: async () => {
+					createCalls += 1;
+					return {
+						action: 'created',
+						draftUuid: 'draft-1',
+						draftName: 'CLI session 2026-12-13',
+						lockVersion: 1,
+					};
+				},
+				updatePageDraftFn: async (_pageUuid, draftUuid, payload) => {
+					updateCalls += 1;
+					return {
+						action: 'updated',
+						draftUuid,
+						draftName: 'CLI session 2026-12-13',
+						lockVersion: payload.lockVersion + 1,
+					};
+				},
+				oraFn,
+				logFn: () => {},
+			});
+
+		// 1. Metadata-only edit before any draft exists: no draft created
+		await invoke();
+		assert.equal(createCalls, 0);
+		assert.equal(updateCalls, 0);
+		assert.equal(metadataCalls, 1);
+
+		// 2. Body edit: creates 1 draft
+		currentPage = {
+			...currentPage,
+			body: [{ type: 'row', blocks: [{ type: 'text', text: 'v2' }] }],
+		};
+		await invoke();
+		assert.equal(createCalls, 1);
+		assert.equal(updateCalls, 0);
+
+		// 3. Metadata-only edit after draft exists: no draft PATCH
+		currentPage = {
+			...currentPage,
+			metaTitle: 'Updated SEO',
+		};
+		await invoke();
+		assert.equal(createCalls, 1);
+		assert.equal(updateCalls, 0);
+		assert.equal(metadataCalls, 2);
+
+		// 4. Re-save with no changes: no draft PATCH and no metadata PATCH
+		await invoke();
+		assert.equal(createCalls, 1);
+		assert.equal(updateCalls, 0);
+		assert.equal(metadataCalls, 2);
+		assert.equal(
+			loaders.every((loader) => loader.succeeded),
+			true
+		);
 	});
 });
