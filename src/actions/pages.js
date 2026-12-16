@@ -702,7 +702,11 @@ export async function deployVersionedPage({
 		draftAction = draftResult.action;
 		usedDraftName = draftResult.draftName;
 
-		if (publish && draftResult.draftUuid) {
+		if (
+			publish &&
+			(bodyChanged || shouldPublishOffsitePage) &&
+			draftResult.draftUuid
+		) {
 			try {
 				await publishPageDraft(pageData.uuid, draftResult.draftUuid, {
 					lockVersion: draftResult.lockVersion,

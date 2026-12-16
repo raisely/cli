@@ -1593,6 +1593,16 @@ describe('deploy command', () => {
 			},
 		});
 		mocks.getOrganisationCampaignVersioning.mockResolvedValue(true);
+		mocks.getCampaignPages.mockResolvedValue([
+			{
+				uuid: 'page-home',
+				campaignUuid: 'campaign-uuid',
+				path: '/',
+				title: 'Home',
+				status: 'PUBLISHED',
+				body: [{ type: 'row', blocks: [{ text: 'Old' }] }],
+			},
+		]);
 		mocks.getPageDrafts.mockRejectedValueOnce(
 			Object.assign(new Error('Page drafts are not available'), {
 				status: 404,

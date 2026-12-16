@@ -1086,6 +1086,45 @@ describe('deployVersionedPage', () => {
 		});
 	});
 
+	test('does not publish an existing open draft when local body already matches live', async () => {
+		const liveBody = [
+			{ type: 'row', blocks: [{ type: 'text', text: 'Current live' }] },
+		];
+		const remote = makePage({
+			body: liveBody,
+			hasDrafts: true,
+		});
+		const local = makePage({ body: liveBody });
+
+		mocks.api.mockResolvedValueOnce({
+			data: {
+				drafts: [{ uuid: 'draft-1', name: 'CLI deploy', lockVersion: 2 }],
+				openDraft: {
+					uuid: 'draft-1',
+					name: 'CLI deploy',
+					lockVersion: 2,
+					body: liveBody,
+				},
+			},
+		});
+
+		const result = await deployVersionedPage({
+			pageData: local,
+			remotePage: remote,
+			publish: true,
+		});
+
+		expect(result).toEqual({
+			mode: 'versioned',
+			metadataUpdated: false,
+			draftAction: 'skipped',
+			draftName: 'CLI deploy',
+			published: false,
+			warnings: [],
+		});
+		expect(mocks.api).toHaveBeenCalledTimes(1);
+	});
+
 	test('publishes a draft on an off-site (DRAFT) page without emitting the offline note', async () => {
 		const remote = makePage({ status: 'DRAFT' });
 		const local = makePage({
